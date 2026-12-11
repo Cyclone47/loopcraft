@@ -24,8 +24,8 @@ loopcraft-project = { workspace = true }
 loopcraft-audio = { workspace = true }
 loopcraft-engine = { workspace = true }
 # The CLAP interface as Rust types (MIT OR Apache-2.0), and loading a plugin's library (ISC).
-clap-sys = "0.5"
-libloading = "0.8"
+clap-sys = "0.6"
+libloading = "0.9"
 # The VST3 interface as Rust types and COM helpers (MIT OR Apache-2.0), generated from the SDK headers.
 vst3 = "0.3"
 log = { workspace = true }
@@ -34,7 +34,7 @@ serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # Editor windows and the crash guard's exception codes.
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_LibraryLoader", "Win32_Graphics_Gdi", "Win32_UI_HiDpi"] }
 
 [build-dependencies]
 # Compiles the crash guard (`src/guard.c`) where there is a C compiler for it.
