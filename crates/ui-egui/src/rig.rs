@@ -58,8 +58,13 @@ impl Rig {
 
     /// As [`Rig::hosted`], on the desk `session` has (the windows layout, when it was switched to).
     pub fn windows(session: Session, step: f32, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
+        Rig::sized(session, step, vec2(1400.0, 900.0), host)
+    }
+
+    /// As [`Rig::windows`], in a window of `size` (a short one, say).
+    pub fn sized(session: Session, step: f32, size: egui::Vec2, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
         let (tx, rx) = channel();
-        let harness = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(step);
+        let harness = Harness::builder().with_size(size).with_step_dt(step);
         let mut rig = Rig { h: harness.build_eframe(|_| host(LoopcraftApp::new(session).with_control(rx))), tx };
         rig.frames(3);
         rig

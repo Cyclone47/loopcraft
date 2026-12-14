@@ -539,124 +539,128 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let mut action: Option<(&str, serde_json::Value)> = None;
         let (mut rename, mut new_group) = (false, false);
         resp.context_menu(|ui| {
-            let menu = id("menu");
-            // The channels layered under this one, by index, and with the selected ones added.
-            let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
-            let layered: Vec<usize> = layer.iter().chain(&selected).copied().filter(|child| *child != i).collect();
-            rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-            if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, "Channel colour") {
-                action = Some(("channel.set", json!({"channels": targets(i), "color": color})));
-            }
-            let entry = widgets::sub_menu(ui, "Move to group", |ui| {
-                for (n, group) in ["Unsorted"].into_iter().chain(groups.iter().copied()).enumerate() {
-                    if widgets::menu_item(app, ui, &menu, &format!("group{n}"), group, true) {
-                        action = Some(("channel.group", json!({"channels": targets(i), "group": if n == 0 { "" } else { group }})));
-                    }
+            // A short window cuts the menu off: it scrolls within the window instead.
+            let room = (ui.ctx().content_rect().height() - 24.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt("rack.menu").max_height(room).show(ui, |ui| {
+                let menu = id("menu");
+                // The channels layered under this one, by index, and with the selected ones added.
+                let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
+                let layered: Vec<usize> = layer.iter().chain(&selected).copied().filter(|child| *child != i).collect();
+                rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
+                if let Some(color) = widgets::color_menu(app, ui, &menu, ch.color, "Channel colour") {
+                    action = Some(("channel.set", json!({"channels": targets(i), "color": color})));
                 }
-                ui.separator();
-                new_group = widgets::menu_item(app, ui, &menu, "newGroup", "New group…", true);
-            });
-            widgets::submenu(app, ui, &format!("{menu}.group"), "Move to group", &entry);
-            ui.separator();
-            let visible_generators = loopcraft_engine::workspace::visible_kinds();
-            let installed_generators: Vec<_> = loopcraft_engine::hosting::offered().into_iter().filter(|(_, f)| f.instrument).collect();
-            // A channel whose sample plays audio clips in the playlist keeps it: the clips would lose their audio.
-            let plays_clips = app
-                .session
-                .project
-                .channels
-                .get(i)
-                .is_some_and(|ch| app.session.project.all_clips().any(|c| c.source == loopcraft_project::ClipSource::Audio { channel: ch.id }));
-            for (sub_id, sub_label, is_replace) in [("insert", "Insert", false), ("replace", "Replace", true)] {
-                let entry = widgets::sub_menu(ui, sub_label, |ui| {
-                    let enabled = !(is_replace && plays_clips);
-                    if !enabled {
-                        widgets::menu_item(app, ui, &menu, &format!("{sub_id}.why"), "Its audio clips in the playlist play its sample", false);
-                        ui.separator();
-                    }
-                    if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.picker"), "Open plugin picker", enabled) {
-                        let row = if is_replace { json!({"open": true, "replace": i}) } else { json!({"open": true, "at": i}) };
-                        action = Some(("view.pluginPicker", row));
-                    }
-                    if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.more"), "More plugins…", true) {
-                        action = Some(("options.plugins", json!({})));
+                let entry = widgets::sub_menu(ui, "Move to group", |ui| {
+                    for (n, group) in ["Unsorted"].into_iter().chain(groups.iter().copied()).enumerate() {
+                        if widgets::menu_item(app, ui, &menu, &format!("group{n}"), group, true) {
+                            action = Some(("channel.group", json!({"channels": targets(i), "group": if n == 0 { "" } else { group }})));
+                        }
                     }
                     ui.separator();
-                    // The instruments scroll: with many installed ones the list is longer than the window.
-                    egui::ScrollArea::vertical().id_salt(sub_id).max_height(320.0).show(ui, |ui| {
-                        for k in visible_generators.iter().filter(|k| k.is_generator()) {
-                            if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.{}", k.id()), k.label(), enabled) {
-                                action = if is_replace {
-                                    Some(("channel.replace", json!({"channel": i, "kind": k.id()})))
-                                } else {
-                                    Some(("channel.add", json!({"kind": k.id(), "at": i})))
-                                };
-                            }
-                        }
-                        if !installed_generators.is_empty() {
+                    new_group = widgets::menu_item(app, ui, &menu, "newGroup", "New group…", true);
+                });
+                widgets::submenu(app, ui, &format!("{menu}.group"), "Move to group", &entry);
+                ui.separator();
+                let visible_generators = loopcraft_engine::workspace::visible_kinds();
+                let installed_generators: Vec<_> = loopcraft_engine::hosting::offered().into_iter().filter(|(_, f)| f.instrument).collect();
+                // A channel whose sample plays audio clips in the playlist keeps it: the clips would lose their audio.
+                let plays_clips = app
+                    .session
+                    .project
+                    .channels
+                    .get(i)
+                    .is_some_and(|ch| app.session.project.all_clips().any(|c| c.source == loopcraft_project::ClipSource::Audio { channel: ch.id }));
+                for (sub_id, sub_label, is_replace) in [("insert", "Insert", false), ("replace", "Replace", true)] {
+                    let entry = widgets::sub_menu(ui, sub_label, |ui| {
+                        let enabled = !(is_replace && plays_clips);
+                        if !enabled {
+                            widgets::menu_item(app, ui, &menu, &format!("{sub_id}.why"), "Its audio clips in the playlist play its sample", false);
                             ui.separator();
-                            for (n, f) in &installed_generators {
-                                if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.installed.{n}"), &f.name, enabled) {
+                        }
+                        if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.picker"), "Open plugin picker", enabled) {
+                            let row = if is_replace { json!({"open": true, "replace": i}) } else { json!({"open": true, "at": i}) };
+                            action = Some(("view.pluginPicker", row));
+                        }
+                        if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.more"), "More plugins…", true) {
+                            action = Some(("options.plugins", json!({})));
+                        }
+                        ui.separator();
+                        // The instruments scroll: with many installed ones the list is longer than the window.
+                        egui::ScrollArea::vertical().id_salt(sub_id).max_height(320.0).show(ui, |ui| {
+                            for k in visible_generators.iter().filter(|k| k.is_generator()) {
+                                if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.{}", k.id()), k.label(), enabled) {
                                     action = if is_replace {
-                                        Some(("plugin.addInstalled", json!({"plugin": n, "replace": i})))
+                                        Some(("channel.replace", json!({"channel": i, "kind": k.id()})))
                                     } else {
-                                        Some(("plugin.addInstalled", json!({"plugin": n, "at": i})))
+                                        Some(("channel.add", json!({"kind": k.id(), "at": i})))
                                     };
                                 }
                             }
-                        }
+                            if !installed_generators.is_empty() {
+                                ui.separator();
+                                for (n, f) in &installed_generators {
+                                    if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.installed.{n}"), &f.name, enabled) {
+                                        action = if is_replace {
+                                            Some(("plugin.addInstalled", json!({"plugin": n, "replace": i})))
+                                        } else {
+                                            Some(("plugin.addInstalled", json!({"plugin": n, "at": i})))
+                                        };
+                                    }
+                                }
+                            }
+                        });
                     });
-                });
-                widgets::submenu(app, ui, &format!("{menu}.{sub_id}"), sub_label, &entry);
-            }
-            for (label, command, params) in [
-                ("", "", json!(null)),
-                ("Piano roll", "view.pianoRoll", json!({"open": true})),
-                ("", "", json!(null)),
-                ("Fill each 2 steps", "channel.fillSteps", json!({"channel": i, "every": 2})),
-                ("Fill each 4 steps", "channel.fillSteps", json!({"channel": i, "every": 4})),
-                ("Rotate left", "step.rotate", json!({"channel": i, "by": -1})),
-                ("Rotate right", "step.rotate", json!({"channel": i, "by": 1})),
-                ("Randomize", "step.randomize", json!({"channel": i, "density": 0.4})),
-                ("", "", json!(null)),
-                ("Copy steps", "step.copyRow", json!({"channel": i})),
-                ("Paste steps", "step.pasteRow", json!({"channel": i})),
-                ("Clear steps", "step.clear", json!({"channel": i})),
-                ("Clear notes in this pattern", "note.clear", json!({"channel": i})),
-                ("", "", json!(null)),
-                ("Layer selected channels under this one", "channel.layer", json!({"channel": i, "children": layered})),
-                ("Clear layer", "channel.layer", json!({"channel": i, "children": []})),
-                ("", "", json!(null)),
-                // With the row among several selected ones, these work on them all.
-                ("Route to free mixer track", "channel.routeToFree", json!({"channels": targets(i)})),
-                ("Move up", "channel.moveUp", json!({"channels": targets(i)})),
-                ("Move down", "channel.moveDown", json!({"channels": targets(i)})),
-                ("Clone", "channel.clone", json!({"channels": targets(i)})),
-                ("Delete", "channel.remove", json!({"channels": targets(i)})),
-                ("", "", json!(null)),
-                ("Save state…", "channel.saveState", json!({"channel": i})),
-                ("Load state…", "channel.loadState", json!({"channel": i})),
-            ] {
-                if label.is_empty() {
-                    ui.separator();
-                } else if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
-                    action = Some((command, params));
+                    widgets::submenu(app, ui, &format!("{menu}.{sub_id}"), sub_label, &entry);
                 }
-            }
-            // A kit comes apart into a sampler channel a pad.
-            if ch.plugin.kind == PluginKind::DrumPads && widgets::menu_item(app, ui, &menu, "splitKitIntoChannels", "Split kit into channels", true) {
-                action = Some(("pads.toChannels", json!({"channel": i})));
-            }
-            // Several samplers with a sample, selected together, go into one kit, a pad each.
-            let kit = targets(i);
-            let one_shots =
-                kit.iter().all(|c| project.channels.get(*c).is_some_and(|ch| ch.plugin.kind == PluginKind::Sampler && !ch.plugin.sample.is_empty()));
-            if (2..=drum_pads::PADS).contains(&kit.len())
-                && one_shots
-                && widgets::menu_item(app, ui, &menu, "makeADrumKitOfTheSelected", "Make a drum kit of the selected", true)
-            {
-                action = Some(("pads.fromChannels", json!({"channels": kit})));
-            }
+                for (label, command, params) in [
+                    ("", "", json!(null)),
+                    ("Piano roll", "view.pianoRoll", json!({"open": true})),
+                    ("", "", json!(null)),
+                    ("Fill each 2 steps", "channel.fillSteps", json!({"channel": i, "every": 2})),
+                    ("Fill each 4 steps", "channel.fillSteps", json!({"channel": i, "every": 4})),
+                    ("Rotate left", "step.rotate", json!({"channel": i, "by": -1})),
+                    ("Rotate right", "step.rotate", json!({"channel": i, "by": 1})),
+                    ("Randomize", "step.randomize", json!({"channel": i, "density": 0.4})),
+                    ("", "", json!(null)),
+                    ("Copy steps", "step.copyRow", json!({"channel": i})),
+                    ("Paste steps", "step.pasteRow", json!({"channel": i})),
+                    ("Clear steps", "step.clear", json!({"channel": i})),
+                    ("Clear notes in this pattern", "note.clear", json!({"channel": i})),
+                    ("", "", json!(null)),
+                    ("Layer selected channels under this one", "channel.layer", json!({"channel": i, "children": layered})),
+                    ("Clear layer", "channel.layer", json!({"channel": i, "children": []})),
+                    ("", "", json!(null)),
+                    // With the row among several selected ones, these work on them all.
+                    ("Route to free mixer track", "channel.routeToFree", json!({"channels": targets(i)})),
+                    ("Move up", "channel.moveUp", json!({"channels": targets(i)})),
+                    ("Move down", "channel.moveDown", json!({"channels": targets(i)})),
+                    ("Clone", "channel.clone", json!({"channels": targets(i)})),
+                    ("Delete", "channel.remove", json!({"channels": targets(i)})),
+                    ("", "", json!(null)),
+                    ("Save state…", "channel.saveState", json!({"channel": i})),
+                    ("Load state…", "channel.loadState", json!({"channel": i})),
+                ] {
+                    if label.is_empty() {
+                        ui.separator();
+                    } else if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
+                        action = Some((command, params));
+                    }
+                }
+                // A kit comes apart into a sampler channel a pad.
+                if ch.plugin.kind == PluginKind::DrumPads && widgets::menu_item(app, ui, &menu, "splitKitIntoChannels", "Split kit into channels", true) {
+                    action = Some(("pads.toChannels", json!({"channel": i})));
+                }
+                // Several samplers with a sample, selected together, go into one kit, a pad each.
+                let kit = targets(i);
+                let one_shots =
+                    kit.iter().all(|c| project.channels.get(*c).is_some_and(|ch| ch.plugin.kind == PluginKind::Sampler && !ch.plugin.sample.is_empty()));
+                if (2..=drum_pads::PADS).contains(&kit.len())
+                    && one_shots
+                    && widgets::menu_item(app, ui, &menu, "makeADrumKitOfTheSelected", "Make a drum kit of the selected", true)
+                {
+                    action = Some(("pads.fromChannels", json!({"channels": kit})));
+                }
+            });
         });
         if rename {
             app.ask("Rename channel", &ch.name, "channel.set", json!({"channel": i}));
@@ -1101,6 +1105,37 @@ mod tests {
         assert!(rig.app().out_of_sight(&last), "the list scrolls instead of running off the window");
         // A click on it scrolls it into sight and inserts it at the row.
         rig.click(&last);
+        let project = &rig.app().session.project;
+        assert_eq!((project.channels.len(), project.channels[0].plugin.kind), (channels + 1, kind));
+    }
+
+    #[test]
+    fn the_row_menu_scrolls_in_a_short_window_and_reaches_load_state_and_the_last_instrument() {
+        use std::{cell::RefCell, rc::Rc};
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let picker = {
+            let asked = asked.clone();
+            Box::new(move |dialog| {
+                asked.borrow_mut().push(dialog);
+                None
+            })
+        };
+        let mut session = Session::default();
+        crate::rig::tiled(&mut session);
+        let mut rig = crate::rig::Rig::sized(session, 1.0 / 60.0, vec2(1000.0, 640.0), |app| app.with_file_picker(picker));
+        let row = rig.rect("rack.0.name").center();
+        rig.click_at(row, json!({"button": "secondary"}));
+        // The menu is taller than the window: it stays inside it and scrolls.
+        assert!(rig.app().out_of_sight("rack.0.menu.loadState"), "the last entries are scrolled to, not cut off");
+        rig.click("rack.0.menu.loadState");
+        assert_eq!(*asked.borrow(), [FileDialog::OpenChannelState]);
+
+        let channels = rig.app().session.project.channels.len();
+        let kind = loopcraft_engine::workspace::visible_kinds().into_iter().rfind(|k| k.is_generator()).unwrap();
+        let row = rig.rect("rack.0.name").center();
+        rig.click_at(row, json!({"button": "secondary"}));
+        rig.click("rack.0.menu.insert");
+        rig.click(&format!("rack.0.menu.insert.{}", kind.id()));
         let project = &rig.app().session.project;
         assert_eq!((project.channels.len(), project.channels[0].plugin.kind), (channels + 1, kind));
     }
