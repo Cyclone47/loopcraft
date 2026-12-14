@@ -179,10 +179,19 @@ pub fn menu_entry(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, l
     app.register_in(ui, &format!("{menu}.{item}"), button.rect);
     access(app, ui, button.id, |node| node.set_role(Role::MenuItem));
     app.focus.entry(&button, label, focus::Menu::Item);
+    reveal_focused(ui, &button);
     if button.clicked() {
         ui.close();
     }
     button.clicked()
+}
+
+/// A menu entry the keyboard has just moved to is scrolled into sight, when its menu (or a list
+/// in it) scrolls and it was out of sight.
+fn reveal_focused(ui: &Ui, entry: &Response) {
+    if entry.gained_focus() && !ui.clip_rect().contains_rect(entry.rect) {
+        ui.scroll_to_rect(entry.rect, None);
+    }
 }
 
 /// A row `item` of a long list in an open menu that makes only the rows in sight
@@ -205,6 +214,7 @@ pub fn list_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, la
 pub fn submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &Response) {
     app.register_in(ui, id, entry.rect);
     app.focus.entry(entry, label, focus::Menu::Sub);
+    reveal_focused(ui, entry);
 }
 
 /// An entry of an open menu that opens the submenu `content` while the pointer is on it (or it is

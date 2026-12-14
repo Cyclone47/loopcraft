@@ -1141,6 +1141,67 @@ mod tests {
     }
 
     #[test]
+    fn the_keyboard_scrolls_the_row_menu_and_its_instruments_to_the_entry_it_moves_to() {
+        use crate::tests_journeys::{chord, on};
+        use egui_kittest::kittest::Queryable;
+        use std::{cell::RefCell, rc::Rc};
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let picker = {
+            let asked = asked.clone();
+            Box::new(move |dialog| {
+                asked.borrow_mut().push(dialog);
+                None
+            })
+        };
+        let mut session = Session::default();
+        crate::rig::tiled(&mut session);
+        let mut rig = crate::rig::Rig::sized(session, 1.0 / 60.0, vec2(1000.0, 640.0), |app| app.with_file_picker(picker));
+        // The row's menu, from its name, with the keyboard alone.
+        let open_menu = |rig: &mut crate::rig::Rig| {
+            let group = rig.h.get_by_role_and_label(egui::accesskit::Role::Group, "Kick, channel 1");
+            group.get_by_role_and_label(egui::accesskit::Role::Button, "Open instrument").focus();
+            rig.frames(3);
+            chord(rig, "shift", "F10");
+            rig.frames(3);
+            assert_eq!(on(rig), "rack.0.menu.rename");
+        };
+        open_menu(&mut rig);
+        assert!(rig.app().out_of_sight("rack.0.menu.loadState"));
+        // End goes to the last entry, cut off by the short window: it is scrolled into sight.
+        rig.key("End");
+        rig.frames(30);
+        assert_eq!(on(&rig), "rack.0.menu.loadState");
+        assert!(!rig.app().out_of_sight("rack.0.menu.loadState"), "the entry the keyboard is on is in sight");
+        rig.key("Enter");
+        assert_eq!(*asked.borrow(), [FileDialog::OpenChannelState]);
+
+        // Into Insert, and to its last instrument, scrolled into sight the same way.
+        let channels = rig.app().session.project.channels.len();
+        let kind = loopcraft_engine::workspace::visible_kinds().into_iter().rfind(|k| k.is_generator()).unwrap();
+        let last = format!("rack.0.menu.insert.{}", kind.id());
+        open_menu(&mut rig);
+        rig.key("I");
+        rig.frames(10);
+        assert_eq!(on(&rig), "rack.0.menu.insert");
+        rig.key("ArrowRight");
+        rig.frames(5);
+        rig.key("ArrowRight");
+        rig.frames(5);
+        assert_eq!(on(&rig), "rack.0.menu.insert.picker");
+        assert!(rig.app().out_of_sight(&last));
+        rig.key("End");
+        rig.frames(30);
+        // The last built-in instrument, or an installed one after it (another test may have installed some).
+        let landed = on(&rig);
+        assert!(landed == last || landed.starts_with("rack.0.menu.insert.installed."), "{landed}");
+        assert!(!rig.app().out_of_sight(&landed), "the instrument the keyboard is on is in sight");
+        rig.key("Enter");
+        let project = &rig.app().session.project;
+        let added = if landed == last { kind } else { PluginKind::HostedInstrument };
+        assert_eq!((project.channels.len(), project.channels[0].plugin.kind), (channels + 1, added));
+    }
+
+    #[test]
     fn selected_samplers_become_a_kit_from_the_row_menu() {
         let mut session = Session::default();
         for name in ["kick", "snare"] {
