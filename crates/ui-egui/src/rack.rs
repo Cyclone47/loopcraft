@@ -542,11 +542,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // A short window cuts the menu off: it scrolls within the window instead, and opens
             // at its top, on the entry the keyboard starts on.
             let room = (ui.ctx().content_rect().height() - 24.0).max(120.0);
-            let mut scroll = egui::ScrollArea::vertical().id_salt("rack.menu").max_height(room);
-            if widgets::menu_opened(ui, "rack.menu") {
-                scroll = scroll.vertical_scroll_offset(0.0);
-            }
-            scroll.show(ui, |ui| {
+            widgets::menu_scroll(ui, "rack.menu", room, |ui| {
                 let menu = id("menu");
                 // The channels layered under this one, by index, and with the selected ones added.
                 let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
@@ -1174,6 +1170,23 @@ mod tests {
         };
         open_menu(&mut rig);
         assert!(rig.app().out_of_sight("rack.0.menu.loadState"));
+        // Closed while End is still scrolling it down, and opened again: it stays at its top.
+        let top = |rig: &crate::rig::Rig| rig.rect("rack.0.menu.rename").top();
+        let at_rest = top(&rig);
+        rig.h.key_press(egui::Key::End);
+        let mut moving = 0;
+        while top(&rig) == at_rest && moving < 30 {
+            rig.frames(1);
+            moving += 1;
+        }
+        assert!(top(&rig) < at_rest && rig.app().out_of_sight("rack.0.menu.loadState"), "mid-way down after {moving} frames");
+        rig.h.key_press(egui::Key::Escape);
+        rig.frames(3);
+        assert!(!rig.has("rack.0.menu.rename"), "the menu closed");
+        open_menu(&mut rig);
+        rig.frames(60);
+        assert_eq!(top(&rig), at_rest, "the scroll it was in the middle of is forgotten");
+        assert!(!rig.app().out_of_sight("rack.0.menu.rename"));
         // End goes to the last entry, cut off by the short window: it is scrolled into sight.
         rig.key("End");
         rig.frames(30);

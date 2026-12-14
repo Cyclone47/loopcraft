@@ -194,9 +194,23 @@ fn reveal_focused(ui: &Ui, entry: &Response) {
     }
 }
 
-/// Whether the menu laid out under `key` opens this frame (it was not shown the frame before):
-/// a scrolling menu then starts at its top again, where the keyboard's first entry is.
-pub fn menu_opened(ui: &Ui, key: &str) -> bool {
+/// A menu's contents in a scroll area at most `height` tall, which opens at its top, where the
+/// keyboard's first entry is: where it scrolled to when it closed, or was still scrolling
+/// towards, is forgotten.
+pub fn menu_scroll<R>(ui: &mut Ui, key: &str, height: f32, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let scroll_id = egui::Id::new(("menu.scroll", key));
+    if menu_opened(ui, key)
+        && let Some(id) = ui.data(|d| d.get_temp::<egui::Id>(scroll_id))
+    {
+        ui.data_mut(|d| d.remove::<egui::scroll_area::State>(id));
+    }
+    let output = egui::ScrollArea::vertical().id_salt(key).max_height(height).show(ui, add_contents);
+    ui.data_mut(|d| d.insert_temp(scroll_id, output.id));
+    output.inner
+}
+
+/// Whether the menu laid out under `key` opens this frame (it was not shown the frame before).
+fn menu_opened(ui: &Ui, key: &str) -> bool {
     let id = egui::Id::new(("menu.shown", key));
     let frame = ui.ctx().cumulative_frame_nr();
     let shown = ui.data_mut(|d| {
