@@ -194,6 +194,19 @@ fn reveal_focused(ui: &Ui, entry: &Response) {
     }
 }
 
+/// Whether the menu laid out under `key` opens this frame (it was not shown the frame before):
+/// a scrolling menu then starts at its top again, where the keyboard's first entry is.
+pub fn menu_opened(ui: &Ui, key: &str) -> bool {
+    let id = egui::Id::new(("menu.shown", key));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let shown = ui.data_mut(|d| {
+        let shown = d.get_temp::<u64>(id);
+        d.insert_temp(id, frame);
+        shown
+    });
+    shown.is_none_or(|shown| shown + 1 < frame)
+}
+
 /// A row `item` of a long list in an open menu that makes only the rows in sight
 /// (`ScrollArea::show_rows`): a [`menu_item`] whose keyboard the list moves itself
 /// ([`focus::Menu::Row`]). Lay it out under an id of the row's own (`Ui::push_id`), so that it

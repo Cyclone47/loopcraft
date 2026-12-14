@@ -384,9 +384,9 @@ impl FxChain {
     /// Runs the insert's effects over `l` and `r`; `key` is its sidechain bus, `impulses` what the
     /// convolution reverbs convolve with, `hosts` the loaded installed effects, `song` where the song is as the block starts, for the
     /// effects that go by it. `transports` is where the song is as installed effects are told it,
-    /// at the start of each [`crate::hosted::MAX_BLOCK`] of the block; past its end, standing still
-    /// at the start at `tempo`. Answers whether the chain had to be made first (see
-    /// [`FxChain::new`]): an allocation on the caller's thread.
+    /// at the start of each part of the block, by the frame it starts at ([`crate::hosted::parts`]);
+    /// none noted, standing still at the start at `tempo`. Answers whether the chain had to be made
+    /// first (see [`FxChain::new`]): an allocation on the caller's thread.
     pub fn process_at(
         &mut self,
         effects: &[EffectSlot],
@@ -395,7 +395,7 @@ impl FxChain {
         key: &[Vec<f32>; 2],
         impulses: &Impulses,
         hosts: &Hosts,
-        transports: &[crate::hosted::Transport],
+        transports: &[(usize, crate::hosted::Transport)],
         sr: f32,
         tempo: f32,
         song: Song,
@@ -449,9 +449,9 @@ impl FxChain {
                         }
                     }
                     let still = crate::hosted::Transport { tempo: f64::from(tempo), ..Default::default() };
-                    let parts = l.chunks_mut(crate::hosted::MAX_BLOCK).zip(r.chunks_mut(crate::hosted::MAX_BLOCK));
-                    for (n, (bl, br)) in parts.enumerate() {
-                        plugin.process(&[], transports.get(n).unwrap_or(&still), bl, br);
+                    for (start, end, transport) in crate::hosted::parts(transports, l.len(), &still) {
+                        let (Some(bl), Some(br)) = (l.get_mut(start..end), r.get_mut(start..end)) else { break };
+                        plugin.process(&[], transport, bl, br);
                     }
                     if mix < 1.0 {
                         for (side, keep) in [&mut *l, &mut *r].into_iter().zip(dry.iter()) {

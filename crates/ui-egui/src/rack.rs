@@ -539,9 +539,14 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let mut action: Option<(&str, serde_json::Value)> = None;
         let (mut rename, mut new_group) = (false, false);
         resp.context_menu(|ui| {
-            // A short window cuts the menu off: it scrolls within the window instead.
+            // A short window cuts the menu off: it scrolls within the window instead, and opens
+            // at its top, on the entry the keyboard starts on.
             let room = (ui.ctx().content_rect().height() - 24.0).max(120.0);
-            egui::ScrollArea::vertical().id_salt("rack.menu").max_height(room).show(ui, |ui| {
+            let mut scroll = egui::ScrollArea::vertical().id_salt("rack.menu").max_height(room);
+            if widgets::menu_opened(ui, "rack.menu") {
+                scroll = scroll.vertical_scroll_offset(0.0);
+            }
+            scroll.show(ui, |ui| {
                 let menu = id("menu");
                 // The channels layered under this one, by index, and with the selected ones added.
                 let layer: Vec<usize> = ch.settings.layer.iter().filter_map(|child| project.channels.iter().position(|c| c.id == *child)).collect();
@@ -1164,6 +1169,8 @@ mod tests {
             chord(rig, "shift", "F10");
             rig.frames(3);
             assert_eq!(on(rig), "rack.0.menu.rename");
+            // Opened again after End scrolled it down, it starts at its top: Rename is in sight.
+            assert!(!rig.app().out_of_sight("rack.0.menu.rename"), "the entry the keyboard starts on is in sight");
         };
         open_menu(&mut rig);
         assert!(rig.app().out_of_sight("rack.0.menu.loadState"));

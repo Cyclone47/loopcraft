@@ -220,6 +220,11 @@ impl Offline {
                 };
                 // (A stop marker may have ended it first.)
                 if left < 1.0 || !self.r.playing {
+                    // Run to its end, it keeps the tempo it last played at through its tail
+                    // ([`Renderer::ended_tempo`]), not the one past where its last block stopped.
+                    if self.r.playing && self.body > 0 {
+                        self.r.ended_tempo = Some(self.r.block_tempo);
+                    }
                     self.r.playing = false;
                     // Nothing played (an empty song): nothing rings out either.
                     if self.body == 0 {

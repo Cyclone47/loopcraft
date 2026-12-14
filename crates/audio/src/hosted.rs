@@ -131,6 +131,27 @@ pub fn set_loader(loader: Box<dyn Loader>) -> bool {
 
 /// The longest block the render asks of a plugin: the real-time callback's blocks are cut to it.
 pub const MAX_BLOCK: usize = 4096;
+
+/// The parts a block of `frames` is handed to a plugin in, each as its first and past-last frame
+/// and where the song is at its start: `transports` notes that, each where its part starts (in
+/// order; a part ends where the next starts, [`MAX_BLOCK`] frames on at most). Before the first
+/// one noted, or none noted at all, the song stands `still`.
+pub fn parts<'a>(transports: &'a [(usize, Transport)], frames: usize, still: &'a Transport) -> impl Iterator<Item = (usize, usize, &'a Transport)> {
+    let (mut start, mut next) = (0, 0);
+    std::iter::from_fn(move || {
+        if start >= frames {
+            return None;
+        }
+        while transports.get(next).is_some_and(|(at, _)| *at <= start) {
+            next += 1;
+        }
+        let transport = next.checked_sub(1).and_then(|last| transports.get(last)).map_or(still, |(_, t)| t);
+        let end = transports.get(next).map_or(frames, |(at, _)| *at).min(start.saturating_add(MAX_BLOCK)).min(frames);
+        let part = (start, end, transport);
+        start = end;
+        Some(part)
+    })
+}
 /// The longest delay a plugin is believed to report, in frames (two seconds at 96 kHz): past it a
 /// report is taken for a bug and capped.
 const MAX_DELAY: usize = 192_000;
