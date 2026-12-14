@@ -104,14 +104,17 @@ pub enum Slicing<'a> {
     Equal(usize),
     /// At the start of the sample and at every onset at least this strong.
     Onsets(&'a [Onset], f32),
+    /// At the start of the sample and at every one of these frames (in order, each once).
+    Markers(&'a [usize]),
 }
 
 impl Slicing<'_> {
     fn start(&self, frames: usize, index: usize) -> Option<usize> {
         match *self {
             Slicing::Equal(count) => (index < count).then(|| (index as u64 * frames as u64 / count as u64) as usize),
-            Slicing::Onsets(..) if index == 0 => Some(0),
+            Slicing::Onsets(..) | Slicing::Markers(..) if index == 0 => Some(0),
             Slicing::Onsets(onsets, floor) => onsets.iter().filter(|o| o.strength >= floor && o.frame > 0 && o.frame < frames).nth(index - 1).map(|o| o.frame),
+            Slicing::Markers(at) => at.iter().copied().filter(|frame| *frame > 0 && *frame < frames).nth(index - 1),
         }
     }
 
@@ -211,5 +214,16 @@ mod tests {
         assert!(parts(0, 100).is_empty() && parts(4, 0).is_empty());
         assert_eq!(Slicing::Equal(64).bounds(1 << 28, 63), Some((63 << 22, 1 << 28)), "no overflow on a long sample");
         assert_eq!(Slicing::Equal(8).bounds(4, usize::MAX), None);
+    }
+
+    #[test]
+    fn marker_slices_start_at_the_markers_inside_the_sample() {
+        let parts = |at: &[usize], frames: usize| (0..70).map_while(|i| Slicing::Markers(at).bounds(frames, i)).collect::<Vec<_>>();
+        assert_eq!(parts(&[250, 600, 900], 1000), [(0, 250), (250, 600), (600, 900), (900, 1000)]);
+        // Markers at the ends or past them cut nothing; none leave the whole sample.
+        assert_eq!(parts(&[0, 500, 1000, 4000], 1000), [(0, 500), (500, 1000)]);
+        assert_eq!(parts(&[], 1000), [(0, 1000)]);
+        assert!(parts(&[5], 0).is_empty());
+        assert_eq!(Slicing::Markers(&[5]).bounds(10, usize::MAX), None);
     }
 }

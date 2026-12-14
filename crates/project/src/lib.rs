@@ -517,7 +517,12 @@ impl Project {
 
     /// How curve levels map onto `target`; `None` when the project has no such thing to drive.
     pub fn automation_scale(&self, target: &Target) -> Option<Scale> {
-        let param = |plugin: &Plugin, param: usize| plugin.kind.params().get(param).map(|d| Scale::linear(d.min, d.max));
+        let param = |plugin: &Plugin, param: usize| {
+            // Curves and controllers drive a Slicer's mode across its first two choices, as they did
+            // before Markers joined them: a saved curve, LFO or link picks what it always picked.
+            let legacy = plugin.kind == PluginKind::Slicer && param == slicer::MODE;
+            plugin.kind.params().get(param).map(|d| Scale::linear(d.min, if legacy { d.min + 1.0 } else { d.max }))
+        };
         match *target {
             Target::ChannelVolume { channel } => self.channel(channel).map(|_| UNIT),
             Target::ChannelPan { channel } => self.channel(channel).map(|_| PAN),

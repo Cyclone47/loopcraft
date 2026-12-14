@@ -1,7 +1,7 @@
 //! Slicer commands: a sliced sample laid out as notes, one per slice where the slice sits in the
 //! sample, so a chopped loop first plays back as itself and can then be rearranged.
 
-use loopcraft_audio::{slices, ticks_to_secs};
+use loopcraft_audio::{SLICE_KEYS, slices, ticks_to_secs};
 use loopcraft_project::{MAX_TICK, Note, Plugin, PluginKind, ROOT_KEY};
 use serde_json::{Value, json};
 
@@ -11,15 +11,12 @@ use crate::{Error, Result, Session};
 pub const COMMANDS: &[Command] =
     &[cmd("slicer.toPattern", "Slices to pattern", "", "", "channel? (selected), pattern? (selected; the channel's notes in it are replaced)", to_pattern)];
 
-/// The slices that have a key: `ROOT_KEY` to the top of the keyboard.
-const KEYS: usize = 128 - ROOT_KEY as usize;
-
 impl Session {
     /// The frames (end exclusive) of every playable slice of a Slicer's sample: slice `n` is on key
     /// `ROOT_KEY + n`. Empty for another plugin, and while the sample is not loaded.
     pub fn slice_frames(&self, plugin: &Plugin) -> Vec<(usize, usize)> {
         let Some((audio, slicing)) = slices(plugin, &self.bank).filter(|_| plugin.kind == PluginKind::Slicer) else { return Vec::new() };
-        (0..KEYS).map_while(|n| slicing.bounds(audio.frames(), n)).collect()
+        (0..SLICE_KEYS).map_while(|n| slicing.bounds(audio.frames(), n)).collect()
     }
 }
 
@@ -128,6 +125,108 @@ mod tests {
         assert_eq!(notes(&s), [(0, 96, 60), (96, 48, 61), (144, 144, 62), (288, 96, 63)]);
         let plugin = &s.project.channels[s.channel].plugin;
         assert_eq!((plugin.get(slicer::MODE), s.slice_frames(plugin)), (1.0, vec![(0, 4000), (4000, 6000), (6000, 12000), (12000, 16000)]));
+    }
+
+    #[test]
+    fn marker_slices_are_the_cue_points_of_the_file_else_its_transients() {
+        // Two seconds at 8 kHz with hits on the first and third quarter, and three cue points
+        // elsewhere: a file read from disk.
+        let mut x = vec![0.0f32; 16000];
+        for frame in [0, 8000] {
+            for (t, sample) in x.iter_mut().skip(frame).take(400).enumerate() {
+                *sample = 0.9 * (-(t as f32) / 60.0).exp() * if t % 2 == 0 { 1.0 } else { -1.0 };
+            }
+        }
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![x] };
+        let dir = std::env::temp_dir().join(format!("loopcraft-slicer-markers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (marked, plain) = (dir.join("marked.wav"), dir.join("plain.wav"));
+        let wav = loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16);
+        std::fs::write(&marked, loopcraft_audiofile::mark_wav(wav.clone(), &[2000, 6000, 12000]).unwrap()).unwrap();
+        std::fs::write(&plain, wav).unwrap();
+
+        let mut s = session(&audio);
+        s.execute("channel.add", &json!({"kind": "slicer", "sample": marked.to_str().unwrap()})).unwrap();
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        let plugin = &s.project.channels[s.channel].plugin;
+        assert_eq!(s.slice_frames(plugin), [(0, 2000), (2000, 6000), (6000, 12000), (12000, 16000)]);
+        let out = s.execute("slicer.toPattern", &json!({})).unwrap();
+        assert_eq!(out["slices"].as_u64(), Some(4));
+        assert_eq!(notes(&s), [(0, 48, 60), (48, 96, 61), (144, 144, 62), (288, 96, 63)]);
+        // The other modes do not look at the markers.
+        s.execute("channel.param", &json!({"param": "mode", "value": 1})).unwrap();
+        let transients = s.slice_frames(&s.project.channels[s.channel].plugin);
+        assert_eq!(transients, [(0, 8000), (8000, 16000)]);
+
+        // A file without markers is cut at its transients in Markers mode too.
+        s.execute("channel.add", &json!({"kind": "slicer", "sample": plain.to_str().unwrap()})).unwrap();
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        assert_eq!(s.slice_frames(&s.project.channels[s.channel].plugin), transients);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markers_past_the_last_key_join_the_last_slice_so_the_keys_play_the_whole_sample() {
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 16000]] };
+        let mut s = session(&audio);
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        let cut = |s: &mut Session, markers: usize| {
+            s.add_marked_sample("loop", audio.clone(), (1..=markers).map(|n| n * 200).collect());
+            s.slice_frames(&s.project.channels[s.channel].plugin)
+        };
+        // 67 markers inside: a slice on every key, the last from the last marker to the end.
+        let all = cut(&mut s, SLICE_KEYS - 1);
+        assert_eq!((all.len(), all.last().copied()), (SLICE_KEYS, Some((67 * 200, 16000))));
+        // 68 and 70: the same 68 slices, the last running on over the markers it has no key for.
+        for markers in [SLICE_KEYS, SLICE_KEYS + 2] {
+            assert_eq!(cut(&mut s, markers), all, "{markers} markers");
+        }
+        s.execute("slicer.toPattern", &json!({})).unwrap();
+        let written = notes(&s);
+        let last = written.last().copied().unwrap();
+        assert_eq!((written.len(), last.0 + last.1, last.2), (SLICE_KEYS, 384, 127), "the pattern plays the whole sample");
+    }
+
+    #[test]
+    fn curves_and_controllers_drive_the_mode_between_the_two_choices_they_always_did() {
+        use loopcraft_project::{AutoPoint, AutomationClip, Lfo, LfoShape, Target};
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 16000]] };
+        let mut s = session(&audio);
+        // The sample has markers: whatever now reached the Markers mode would cut at them.
+        s.add_marked_sample("loop", audio.clone(), vec![2000, 6000]);
+        let (i, id) = (s.channel, s.project.channels[s.channel].id);
+        let target = Target::ChannelParam { channel: id, param: slicer::MODE };
+        let (equal, transients) = (16, vec![(0, 16000)]);
+        let cuts_at = |s: &Session, level: f32| {
+            let mut p = (*s.project).clone();
+            p.apply_automation(&target, level);
+            s.slice_frames(&p.channels[i].plugin)
+        };
+        // What a mixer controller hands on (its output, clamped), and every level a curve sets:
+        // under half way is Equal parts, from there to the top Transients, never Markers.
+        for level in [0.0, 0.25, 0.49] {
+            assert_eq!(cuts_at(&s, level).len(), equal, "{level}");
+        }
+        for level in [0.5, 0.75, 1.0] {
+            assert_eq!(cuts_at(&s, level), transients, "{level}");
+        }
+        // A curve at the top with a full-depth square LFO adding to it: clamped at its peak, as before.
+        let point = |tick, value| AutoPoint { tick, value, ..AutoPoint::default() };
+        let lfo = Lfo { on: true, shape: LfoShape::Square, depth: 1.0, ..Lfo::default() };
+        let clip = AutomationClip { target: target.clone(), points: vec![point(0, 1.0)], lfo, ..AutomationClip::default() };
+        let levels: Vec<f32> = (0..96).map(|tick| clip.value_at(f64::from(tick), s.project.tempo).unwrap()).collect();
+        assert!(levels.contains(&1.0) && levels.contains(&0.5), "{levels:?}");
+        assert!(levels.iter().all(|level| cuts_at(&s, *level) == transients));
+        // A MIDI controller linked to the mode, at a quarter and at the top.
+        s.execute("options.midiRemote", &json!({"on": true})).unwrap();
+        s.execute("controller.link", &json!({"target": {"type": "channel-param", "channel": id, "param": slicer::MODE}, "cc": 20})).unwrap();
+        for (value, mode) in [(0.25, 0.0), (1.0, 1.0)] {
+            assert_eq!(s.execute("controller.input", &json!({"cc": 20, "value": value})).unwrap()["linked"], true);
+            assert_eq!(s.project.channels[i].plugin.get(slicer::MODE), mode, "CC at {value}");
+        }
+        // Markers is chosen by hand.
+        s.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+        assert_eq!(s.slice_frames(&s.project.channels[i].plugin).len(), 3);
     }
 
     #[test]

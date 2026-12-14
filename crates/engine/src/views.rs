@@ -8,7 +8,7 @@ use loopcraft_project::{BEAT_UNITS, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, need, num, text, toggle};
+use crate::commands::{Command, cmd, flag, missing, need, num, text, toggle};
 use crate::library::{self, Place};
 use crate::{Error, Result, Session, bounce};
 
@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[
         "Plugin picker",
         "View/Plugin picker",
         "F8",
-        "open? (toggles when omitted), search?, at? (offers instruments only, added at this rack row) | replace? (offers instruments only, put in place of this channel's)",
+        "open? (toggles when omitted), search?, at? (offers instruments only, added at this rack row) | replace? (offers instruments only, put in place of the instrument of the channel on this row, followed by its id)",
         |s, p| pick(s, p, Picker::Plugin),
     ),
     cmd("view.projectPicker", "Project picker", "View/Project picker", "Ctrl+F8", "open? (toggles when omitted), search?", |s, p| pick(s, p, Picker::Project)),
@@ -68,8 +68,20 @@ pub enum Picker {
 pub enum PickFor {
     /// Added as a channel at this rack row.
     Insert(usize),
-    /// Put in place of this channel's instrument.
-    Replace(usize),
+    /// Put in place of the instrument of the channel with this id: kept by id, so that an undo
+    /// that moves the rack's rows while the picker is open does not aim it at another channel.
+    Replace(u32),
+}
+
+impl PickFor {
+    /// The row of the channel a [`PickFor::Replace`] is for, in `project` as it is now; `None`
+    /// for an insert, or when that channel is gone.
+    pub fn replace_row(self, project: &Project) -> Option<usize> {
+        match self {
+            PickFor::Replace(id) => project.channels.iter().position(|c| c.id == id),
+            PickFor::Insert(_) => None,
+        }
+    }
 }
 
 /// Which pickers and tool windows are open. Serde data, as the rest of [`crate::View`] is.
@@ -223,15 +235,16 @@ pub const MAX_SEARCH: usize = 64;
 
 /// Opens or closes a picker. One shows at a time, and it opens with the search it is given.
 fn pick(s: &mut Session, p: &Value, picker: Picker) -> Result<Value> {
-    let tools = &mut s.view.tools;
-    let open = flag(p, "open").unwrap_or(tools.picker != Some(picker));
-    tools.picker = open.then_some(picker);
+    let open = flag(p, "open").unwrap_or(s.view.tools.picker != Some(picker));
     let row = |key: &str| p.get(key).and_then(Value::as_u64).map(|row| row as usize);
-    tools.pick_for = match (open && picker == Picker::Plugin, row("at"), row("replace")) {
-        (true, _, Some(channel)) => Some(PickFor::Replace(channel)),
+    let pick_for = match (open && picker == Picker::Plugin, row("at"), row("replace")) {
+        (true, _, Some(i)) => Some(PickFor::Replace(s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.id)),
         (true, Some(at), None) => Some(PickFor::Insert(at)),
         _ => None,
     };
+    let tools = &mut s.view.tools;
+    tools.picker = open.then_some(picker);
+    tools.pick_for = pick_for;
     tools.search = text(p, "search").unwrap_or_default().chars().take(MAX_SEARCH).collect();
     Ok(json!({"open": open}))
 }
@@ -423,8 +436,10 @@ mod tests {
         assert_eq!(run(&mut s, "view.pluginPicker", json!({"open": false}))["open"], false);
         assert_eq!(s.view.tools.picker, None);
         // Opened for a rack row: it remembers what it picks for, until it opens again or closes.
+        let id = s.project.channels[2].id;
         run(&mut s, "view.pluginPicker", json!({"open": true, "replace": 2}));
-        assert_eq!((s.view.tools.pick_for, &s.inspect()["view"]["tools"]["pick_for"]), (Some(PickFor::Replace(2)), &json!({"replace": 2})));
+        assert_eq!((s.view.tools.pick_for, &s.inspect()["view"]["tools"]["pick_for"]), (Some(PickFor::Replace(id)), &json!({"replace": id})));
+        assert!(s.execute("view.pluginPicker", &json!({"open": true, "replace": 99})).is_err());
         run(&mut s, "view.pluginPicker", json!({"open": true, "at": 1}));
         assert_eq!(s.view.tools.pick_for, Some(PickFor::Insert(1)));
         run(&mut s, "view.pluginPicker", json!({"open": true}));
@@ -478,6 +493,21 @@ mod tests {
         assert_eq!(out["effects"], json!([{"insert": 0, "effects": 1}, {"insert": 2, "effects": 2}]));
         assert_eq!((&out["audio"]["block"], &out["audio"]["sample_rate"], &out["audio"]["voices"]), (&json!(480), &json!(48000.0), &json!(0)));
         assert!((out["audio"]["peak"].as_f64().unwrap() - 0.5).abs() < 1e-6 && out["audio"]["load"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn replace_follows_its_channel_when_an_undo_moves_the_rows_while_the_picker_is_open() {
+        let mut s = Session::default();
+        run(&mut s, "channel.move", json!({"channel": 0, "to": 3}));
+        let moved = s.project.channels[3].id;
+        run(&mut s, "view.pluginPicker", json!({"open": true, "replace": 3}));
+        let pick_for = s.view.tools.pick_for.unwrap();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.project.channels[0].id, pick_for.replace_row(&s.project)), (moved, Some(0)));
+        // Once the channel is gone there is nothing to aim at.
+        run(&mut s, "channel.remove", json!({"channel": 0}));
+        assert_eq!(pick_for.replace_row(&s.project), None);
+        assert_eq!(PickFor::Insert(1).replace_row(&s.project), None);
     }
 
     /// (Toolbar groups are a preference: see the test in `prefs`.)

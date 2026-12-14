@@ -293,6 +293,14 @@ fn log(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
 /// narrowed by its search box. A pick, Esc or a click beside the panel closes it.
 fn overlay(app: &mut LoopcraftApp, ctx: &egui::Context) {
     let Some(picker) = app.session.view.tools.picker else { return };
+    // Opened to replace a channel's instrument, it closes when that channel is gone (an undo).
+    if let Some(pick_for @ PickFor::Replace(_)) = app.session.view.tools.pick_for
+        && pick_for.replace_row(&app.session.project).is_none()
+    {
+        app.session.view.tools.picker = None;
+        app.session.view.tools.pick_for = None;
+        return;
+    }
     let full = ctx.content_rect();
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     egui::Area::new(egui::Id::new("picker")).order(egui::Order::Foreground).fixed_pos(full.min).show(ctx, |ui| {
@@ -359,21 +367,23 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
     let installed = loopcraft_engine::hosting::offered();
     let insert = app.session.insert;
     let pick_for = app.session.view.tools.pick_for;
+    // The row of the channel to replace, where it is now (`overlay` closes the picker when it is gone).
+    let replace = pick_for.and_then(|pick_for| pick_for.replace_row(&app.session.project));
     let channel_name = |i: usize| app.session.project.channels.get(i).map(|ch| ch.name.clone()).unwrap_or_default();
     // What an instrument is added with, and what its key says: a new channel at the end, at the
     // row the picker was opened for, or in place of that channel's instrument.
-    let instrument_hint = match pick_for {
-        None => "as a channel".to_string(),
-        Some(PickFor::Insert(at)) => format!("as a channel at row {}", at + 1),
-        Some(PickFor::Replace(i)) => format!("in place of {}'s instrument", channel_name(i)),
+    let instrument_hint = match (pick_for, replace) {
+        (Some(PickFor::Insert(at)), _) => format!("as a channel at row {}", at + 1),
+        (_, Some(i)) => format!("in place of {}'s instrument", channel_name(i)),
+        _ => "as a channel".to_string(),
     };
     // `replace_key`: what the command names the channel to replace by (`channel.replace` its
     // `channel`, `plugin.addInstalled` its `replace`).
     let with = |mut params: Value, replace_key: &str| {
-        match pick_for {
-            Some(PickFor::Insert(at)) => params["at"] = json!(at),
-            Some(PickFor::Replace(i)) => params[replace_key] = json!(i),
-            None => {}
+        match (pick_for, replace) {
+            (Some(PickFor::Insert(at)), _) => params["at"] = json!(at),
+            (_, Some(i)) => params[replace_key] = json!(i),
+            _ => {}
         }
         params
     };
@@ -618,6 +628,30 @@ mod tests {
         click(&mut h, "picker.plugin.pluck");
         let session = &h.state().session;
         assert_eq!((session.project.channels.len(), session.project.channels[2].plugin.kind, session.channel), (channels + 1, PluginKind::Pluck, 2));
+    }
+
+    #[test]
+    fn replace_keeps_to_its_channel_when_an_undo_moves_the_rows_and_closes_when_it_is_gone() {
+        let mut h = harness();
+        run(&mut h, "channel.move", json!({"channel": 0, "to": 3}));
+        let (moved, other) = (h.state().session.project.channels[3].id, h.state().session.project.channels[0].id);
+        let kinds = |h: &egui_kittest::Harness<'_, LoopcraftApp>| h.state().session.project.channels.iter().map(|c| c.plugin.kind).collect::<Vec<_>>();
+        run(&mut h, "view.pluginPicker", json!({"open": true, "replace": 3, "search": "pluck"}));
+        // Ctrl+Z while the picker is open: the moved channel goes back to row 0, another takes row 3.
+        run(&mut h, "edit.undo", json!({}));
+        let before = kinds(&h);
+        click(&mut h, "picker.plugin.pluck");
+        let channels = &h.state().session.project.channels;
+        assert_eq!((channels[0].id, channels[0].plugin.kind), (moved, PluginKind::Pluck), "the channel it was opened for");
+        assert_eq!(kinds(&h)[1..], before[1..], "no other channel lost its instrument");
+        assert!(channels.iter().any(|c| c.id == other));
+
+        // The channel it was opened for is gone: the picker closes and replaces nothing.
+        let last = h.state().session.project.channels.len() - 1;
+        run(&mut h, "view.pluginPicker", json!({"open": true, "replace": last}));
+        run(&mut h, "channel.remove", json!({"channel": last}));
+        let tools = &h.state().session.view.tools;
+        assert_eq!((tools.picker, tools.pick_for), (None, None));
     }
 
     #[test]

@@ -51,18 +51,19 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 /// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
-pub use slicer::slices;
+pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::Stretched;
 use voice::{Spare, Voice};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
-/// audio (the bank is used as that map), parsed SoundFonts, and the transients of the audio the
-/// Slicer cuts at.
+/// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
+/// (frames, in order, each once) of the audio the Slicer cuts at.
 #[derive(Clone, Default)]
 pub struct SampleBank {
     audio: HashMap<String, Arc<AudioBuffer>>,
     pub fonts: HashMap<String, Arc<SoundFont>>,
     pub onsets: HashMap<String, Arc<[Onset]>>,
+    pub markers: HashMap<String, Arc<[usize]>>,
 }
 
 impl SampleBank {

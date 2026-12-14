@@ -199,7 +199,8 @@ pub mod soundfont {
 
 /// Slicer parameter indexes. Slice `n` plays on key `ROOT_KEY + n`.
 pub mod slicer {
-    /// 0 cuts the sample into `SLICES` equal parts, 1 at its transients.
+    /// 0 cuts the sample into `SLICES` equal parts, 1 at its transients, 2 at the markers its
+    /// file holds (at its transients when it holds none).
     pub const MODE: usize = 0;
     pub const SLICES: usize = 1;
     /// How weak a transient still starts a slice: 0 keeps the strongest only, 1 all of them.
@@ -890,7 +891,7 @@ const SOUND_FONT: &[ParamDesc] = &[
 ];
 
 const SLICER: &[ParamDesc] = &[
-    choice("mode", "Slice at", &["Equal parts", "Transients"], 0.0),
+    choice("mode", "Slice at", &["Equal parts", "Transients", "Markers"], 0.0),
     p("slices", "Slices", 1.0, 64.0, 16.0),
     p("sensitivity", "Sensitivity", 0.0, 1.0, 0.5),
     p("fade", "Fade (ms)", 0.0, 50.0, 2.0),

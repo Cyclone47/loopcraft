@@ -311,7 +311,9 @@ fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
     app.exec("pattern.select", json!({"pattern": index}));
     let notes = project.patterns.get(index).map(|pat| &pat.notes);
     let of = |ch: &Channel| notes.and_then(|n| n.get(&ch.id)).filter(|n| !n.is_empty());
-    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| !rack::fits(project, index, n)));
+    // How many step buttons a rack row has: once for the pattern, not for every channel it plays.
+    let steps = rack::steps_of(project, index);
+    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| !rack::fits(steps, n)));
     let played: Vec<usize> = project.channels.iter().enumerate().filter(|(_, ch)| of(ch).is_some()).map(|(i, _)| i).collect();
     if let Some(channel) = melodic.or_else(|| played.first().copied()) {
         app.exec("channel.select", json!({"channel": channel}));
@@ -324,6 +326,20 @@ fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
         app.exec("channel.filter", json!({}));
     }
     app.show_window(crate::Panel::Rack);
+}
+
+/// The hints of a picker row and of its open key, `piano` when the user always wants the piano roll
+/// (see [`open_pattern`]). The row's gesture to open comes first, so that a narrow hint bar still
+/// shows it and what it does.
+fn open_hints(piano: bool) -> (&'static str, &'static str) {
+    if piano {
+        ("Pattern: double-click (or Enter) to open it in the piano roll, click (or Space) to select it for placing", "Open for editing in the piano roll")
+    } else {
+        (
+            "Pattern: double-click (or Enter) to open its editor, click (or Space) to select it for placing",
+            "Open for editing: in the channel rack when it is only steps, else in the piano roll",
+        )
+    }
 }
 
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
@@ -517,6 +533,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let (listed, headed) = (egui::Id::new("playlist.picker"), egui::Id::new("playlist.heads"));
     let item = |row: usize| focus::Cell::at(listed, 0, row).stop(listed);
     p.rect_filled(picker, 0.0, t::INSET());
+    let (row_hint, key_hint) = open_hints(prefs::always_piano_roll());
     for (i, pat) in project.patterns.iter().enumerate() {
         let row = Rect::from_min_size(picker.min + vec2(6.0, 6.0 + PICK_ROW * i as f32), vec2(picker.width() - 12.0, PICK_ROW - 3.0));
         if row.bottom() > picker.bottom() {
@@ -525,15 +542,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         // From the keyboard Space selects the focused row, as a click does, and Enter opens it, as a
         // double-click does. (Which key pressed it is read before the press spends the key.)
         let enter = ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter));
-        let resp = widgets::hit(
-            app,
-            ui,
-            &format!("playlist.pattern{i}"),
-            row,
-            Sense::click(),
-            "Pattern: click (or Space) to select it, then click the grid to place it; double-click (or Enter) to open it in the piano roll, \
-             or the channel rack when it is only steps",
-        );
+        let resp = widgets::hit(app, ui, &format!("playlist.pattern{i}"), row, Sense::click(), row_hint);
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
         // To a screen reader the row is the pattern by name, a button that is pressed while the
@@ -549,9 +558,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let name = Rect::from_min_max(row.min + vec2(15.0, 0.0), pos2(key.left() - 2.0, row.bottom()));
         widgets::label(&p, name, &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
         let lit = selected || resp.contains_pointer();
-        let hint = "Open for editing: in the piano roll, or the channel rack when it is only steps";
         let open =
-            widgets::bare_button(app, ui, &format!("playlist.pattern{i}.open"), key, Icon::Draw, false, if lit { t::TEXT() } else { t::TEXT_DIM() }, hint);
+            widgets::bare_button(app, ui, &format!("playlist.pattern{i}.open"), key, Icon::Draw, false, if lit { t::TEXT() } else { t::TEXT_DIM() }, key_hint);
         app.focus.cell(ui, open.id, focus::Cell::at(listed, 1, i).stop(listed));
         widgets::access(app, ui, open.id, |node| node.set_label(format!("Open {} for editing", pat.name)));
         let keyed = resp.clicked() && !resp.clicked_by(PointerButton::Primary);

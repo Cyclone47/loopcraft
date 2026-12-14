@@ -1378,10 +1378,9 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     rig.send("ui.click", json!({"id": format!("playlist.clip{clip}"), "double": true}));
     // The first channel with notes in a pattern; with `melodic`, the first with notes the channel rack cannot edit as steps.
     let first = |pat: usize, melodic: bool| {
-        project
-            .channels
-            .iter()
-            .position(|ch| project.patterns[pat].notes.get(&ch.id).is_some_and(|n| !n.is_empty() && (!melodic || !crate::rack::fits(&project, pat, n))))
+        project.channels.iter().position(|ch| {
+            project.patterns[pat].notes.get(&ch.id).is_some_and(|n| !n.is_empty() && (!melodic || !crate::rack::fits(crate::rack::steps_of(&project, pat), n)))
+        })
     };
     let app = rig.app();
     assert!(app.session.view.piano_roll && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
@@ -1417,6 +1416,33 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     assert_eq!((app.session.pattern, Some(app.session.channel)), (beat, first(beat, false)));
     rig.run("options.set", json!({"always_piano_roll": false}));
     rig.click("panel.pianoRoll.close");
+
+    // The hints of a row and of its open key lead with the gesture that opens the pattern and name
+    // the editor it opens in, as the preference has it.
+    let hint = |rig: &mut Rig, id: String| {
+        rig.send("ui.move", json!({"id": id}));
+        rig.frames(2);
+        rig.app().hint.clone()
+    };
+    for piano in [false, true] {
+        rig.run("options.set", json!({"always_piano_roll": piano}));
+        let (row, key) = (hint(&mut rig, format!("playlist.pattern{beat}")), hint(&mut rig, format!("playlist.pattern{beat}.open")));
+        assert!(row.starts_with("Pattern: double-click (or Enter) to open"), "{row}");
+        assert_eq!(row.contains("piano roll"), piano, "{row}");
+        assert_eq!(key.contains("channel rack"), !piano, "{key}");
+        assert!(key.contains("piano roll"), "{key}");
+    }
+    rig.run("options.set", json!({"always_piano_roll": false}));
+
+    // An empty pattern has a row's worth of steps and opens in the channel rack, on the channel
+    // that was selected.
+    let empty = rig.run("pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    let selected = rig.app().session.channel;
+    open(&mut rig, empty);
+    let app = rig.app();
+    assert!(app.session.view.channel_rack && !app.session.view.piano_roll && front(&rig) == Some(Panel::Rack), "{}", app.status);
+    assert_eq!((app.session.pattern, app.session.channel), (empty, selected));
+    rig.click("panel.channelRack.close");
 
     // A rack whose group filter hides every channel with notes in the pattern shows them all; one
     // that shows such a channel is left as it is.

@@ -183,7 +183,7 @@ Plugin id `slicer`.
 
 | Parameter | Id | Range | Unit | Default |
 |---|---|---|---|---|
-| Slice at | `mode` | Equal parts, Transients |  | Equal parts |
+| Slice at | `mode` | Equal parts, Transients, Markers |  | Equal parts |
 | Slices | `slices` | 1 to 64 |  | 16 |
 | Sensitivity | `sensitivity` | 0 to 1 |  | 0.5 |
 | Fade | `fade` | 0 to 50 | ms | 2 |

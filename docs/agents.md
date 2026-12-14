@@ -150,6 +150,7 @@ audio as the chain has left it.
 | `audio.envelope` | `points`: `[[frame, dB], …]` (−60 to 12); empty clears it |
 | `audio.marker` | `at?` (the cursor) adds one, `remove` (index), `clear` |
 | `audio.markersToPads` | A new Drum Pads channel, a pad for each stretch between the markers (16 at most), on the sample with the edits applied |
+| `audio.markersToSlicer` | A new Slicer channel in Markers mode on a new file of the sample as heard (edits and envelope; they stay in the editor) holding the markers as cue points (67 inside the sample at most: a slice per key); answers `channel`, `slices` and `path` |
 | `audio.measure` | `from?`, `to?`: `peak` and `rms` (dBFS), `lufs` (integrated, BS.1770; `null` for silence) |
 | `audio.tempo` | `from?`, `to?`, `set?` (the sampler's stretch tempo). Answers `bpm`; an error with no steady beat |
 | `audio.batch` | `folder`, `out?` (`"<folder> processed"`; never the folder itself), `ops?` (`["mono", {"op": "normalize", "db": -1}, …]`; the dialog's when omitted: `view.audio_editor.batch`), `background?`. Every audio file of the folder (not its subfolders) is read, edited and written as a WAV under a free name; answers `files`, `skipped` (with why) and `count`. Cancelled, it takes back what it wrote |

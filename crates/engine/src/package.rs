@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
-use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, zip};
+use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, mark_wav, zip};
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
 use loopcraft_project::{Plugin, Project};
 use serde::{Deserialize, Serialize};
@@ -343,12 +343,20 @@ fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|c| if c.is_alphanumeric() || " -_.".contains(c) { c } else { '_' })
             .collect();
         // The file as it is on disk. A sample that only lives in memory (the web app), or whose
-        // file has gone since it was loaded, is written as a float WAV, which loses nothing.
+        // file has gone since it was loaded, is written as a float WAV, which loses nothing: the
+        // markers it was loaded with go into it as cue points.
         let bytes = match (crate::read_file(sample.as_str()), s.sample(sample)) {
             (Ok(bytes), _) => bytes,
             (Err(_), Some(audio)) => {
                 file += ".wav";
-                encode_wav(audio, WavFormat::Float32)
+                let markers = s.bank.markers.get(sample.as_str()).map_or(&[][..], |at| &at[..]);
+                match mark_wav(encode_wav(audio, WavFormat::Float32), markers) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        warnings.push(format!("{sample}: {e} (left out of the package)"));
+                        continue;
+                    }
+                }
             }
             (Err(e), None) => {
                 warnings.push(format!("{sample}: {e} (left out of the package)"));
@@ -558,6 +566,28 @@ mod tests {
         let other = json!({"insert": 0, "slot": slot + 1, "sample": file.to_str().unwrap()});
         assert!(matches!(s.execute("mixer.effect", &other), Err(Error::BadParam(_))));
         assert!(matches!(s.execute("mixer.effect", &json!({"insert": 0, "slot": slot, "sample": 3})), Err(Error::BadParam(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sample_whose_file_has_gone_is_packaged_with_its_markers() {
+        let dir = temp("cues");
+        let file = dir.join("loop.wav");
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![(0..16000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect()] };
+        std::fs::write(&file, mark_wav(encode_wav(&audio, WavFormat::Pcm16), &[2000, 6000]).unwrap()).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "channel.add", json!({"kind": "slicer", "sample": file.to_str().unwrap()}));
+        run(&mut s, "channel.param", json!({"param": "mode", "value": 2}));
+        let cuts = s.slice_frames(&s.project.channels[s.channel].plugin);
+        assert_eq!(cuts, [(0, 2000), (2000, 6000), (6000, 16000)]);
+        // The file goes: the package is written from the audio held in memory, markers and all.
+        std::fs::remove_file(&file).unwrap();
+        let out = run(&mut s, "file.exportZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        assert!(out["warnings"] == json!([]), "{out}");
+        let mut t = Session::default();
+        run(&mut t, "file.openZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        let slicer = t.project.channels.iter().find(|c| c.plugin.kind == PluginKind::Slicer).unwrap();
+        assert_eq!(t.slice_frames(&slicer.plugin), cuts);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

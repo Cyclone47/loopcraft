@@ -16,9 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loopcraft_audio::{CLIP_GAIN_DB, FxRender};
+use loopcraft_audiofile::WavFormat;
 use loopcraft_dsp::edit::{self, CURVES, Curve, Edit, MAX_REPAIR, RATES};
 use loopcraft_dsp::{AudioBuffer, Quality};
-use loopcraft_project::{CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler};
+use loopcraft_project::{
+    CLIP_FINE, CLIP_STRETCH, CLIP_TRANSPOSE, Channel, ClipSource, EffectSlot, MAX_TICK, Plugin, PluginKind, Tick, drum_pads, sampler, slicer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -96,6 +99,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "a new Drum Pads channel with a pad for each stretch between the editor's markers (16 at most), on the sample with its edits applied",
         markers_to_pads,
+    ),
+    cmd(
+        "audio.markersToSlicer",
+        "Markers to slicer",
+        "",
+        "",
+        "a new Slicer channel, in Markers mode, on a new file of the sample as the editor plays it (its edits, under its gain envelope) with the editor's markers written in: a slice starts at each marker; the edits stay in the editor",
+        markers_to_slicer,
     ),
     no_history(cmd(
         "audio.measure",
@@ -945,6 +956,67 @@ fn markers_to_pads(s: &mut Session, _: &Value) -> Result<Value> {
     let channel = s.edit().add_channel(Channel { name, plugin, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
     s.channel = channel;
     Ok(json!({"channel": channel, "pads": pads}))
+}
+
+/// At least the bytes of a float WAV of `frames` frames of `channels` channels with `cues` cue
+/// points: its samples and cue points, and room to spare for its headers.
+pub(crate) fn float_wav_bytes(frames: usize, channels: usize, cues: usize) -> u64 {
+    (frames as u64).saturating_mul(channels as u64).saturating_mul(4).saturating_add((cues as u64).saturating_mul(24)).saturating_add(1024)
+}
+
+/// Why a float WAV of `frames` frames of `channels` channels with `cues` cue points could not be
+/// loaded again, if it could not: more frames than the decoder takes, or more bytes than a sample
+/// file may have.
+pub(crate) fn slices_file_unfit(frames: usize, channels: usize, cues: usize) -> Option<String> {
+    let advice = "make the sample shorter, mono or of a lower rate first";
+    if frames > loopcraft_audiofile::MAX_FRAMES {
+        return Some(format!(
+            "the slices file would hold {frames} frames, more than the {} a sample can have to load again: {advice}",
+            loopcraft_audiofile::MAX_FRAMES
+        ));
+    }
+    let (bytes, mb) = (float_wav_bytes(frames, channels, cues), |n: u64| n.div_ceil(1 << 20));
+    (bytes > crate::MAX_FILE_BYTES)
+        .then(|| format!("the slices file would be {} MB, more than the {} MB a sample can be to load again: {advice}", mb(bytes), mb(crate::MAX_FILE_BYTES)))
+}
+
+/// A Slicer on the editor's sample, cut at its markers. The sample as it is heard in the editor
+/// (with its edits, under its gain envelope) is written as a new file with the markers in it as
+/// cue points, which other audio software reads too, so they stay with it. The edits stay in the
+/// editor, and the channel it is open on keeps its file.
+fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
+    let editor = &s.view.audio_editor;
+    let closed = || Error::BadParam("the audio editor is not open".into());
+    let i = s.project.channels.iter().position(|c| Some(c.id) == editor.channel).ok_or_else(closed)?;
+    let heard = s.editor_audio().ok_or_else(closed)?;
+    let frames = heard.frames();
+    let markers: Vec<usize> = editor.markers.iter().copied().filter(|at| *at > 0 && *at < frames).collect();
+    if markers.is_empty() {
+        return Err(Error::BadParam("mark the sample first: a slice starts at each marker inside it".into()));
+    }
+    // A slice for each key the Slicer has: more would leave the last ones unplayed.
+    if markers.len() >= loopcraft_audio::SLICE_KEYS {
+        let most = loopcraft_audio::SLICE_KEYS - 1;
+        return Err(Error::BadParam(format!("a Slicer plays {} slices at most: keep {most} markers inside the sample, not {}", most + 1, markers.len())));
+    }
+    // A file that cannot be loaded again would leave the saved Slicer silent: nothing is made.
+    if let Some(why) = slices_file_unfit(frames, heard.channels.len(), markers.len()) {
+        return Err(Error::BadParam(why));
+    }
+    let audio = edit::envelope(&heard, &editor.envelope);
+    let stem = edit_stem(file_at(s, i, editor.pad).unwrap_or("")).to_string();
+    crate::commands::room_in_rack(s, 1)?;
+    // Float, so what is over full scale in the sample (a float file's peaks) is kept as it is heard.
+    let path = s.keep_marked_wav(&audio, &markers, WavFormat::Float32, |n| format!("{stem} slices {n}.wav"))?;
+    s.add_marked_sample(&path, audio, markers);
+    let mut plugin = Plugin { sample: path.clone(), ..Plugin::new(PluginKind::Slicer) };
+    plugin.set(slicer::MODE, 2.0);
+    let slices = s.slice_frames(&plugin).len();
+    let group = crate::commands::shown_group(s);
+    let channel =
+        s.edit().add_channel(Channel { name: format!("{stem} slices"), plugin, group, ..Channel::default() }).ok_or_else(crate::commands::rack_full)?;
+    s.channel = channel;
+    Ok(json!({"channel": channel, "slices": slices, "path": path}))
 }
 
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {

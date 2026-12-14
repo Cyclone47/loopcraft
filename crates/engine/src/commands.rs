@@ -490,6 +490,11 @@ pub(crate) fn rack_full() -> Error {
     Error::BadParam(format!("the channel rack holds {} channels at most", loopcraft_project::MAX_CHANNELS))
 }
 
+/// The group a new channel is filed under: the one the rack shows, so it does not vanish as it is made.
+pub(crate) fn shown_group(s: &Session) -> String {
+    s.view.rack.filter.clone().filter(|group| crate::steps::groups(&s.project).contains(&group.as_str())).unwrap_or_default()
+}
+
 fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     room_in_rack(s, 1)?;
     let kind = plugin_kind(p, true)?;
@@ -504,9 +509,9 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Adds `channel` to the rack (selected) at the row `at` asks for, the end when omitted. Filed
-/// under the group the rack shows, so it does not vanish as it is made.
+/// under the group the rack shows ([`shown_group`]).
 pub(crate) fn insert_channel(s: &mut Session, p: &Value, channel: Channel) -> Result<usize> {
-    let group = s.view.rack.filter.clone().filter(|group| crate::steps::groups(&s.project).contains(&group.as_str())).unwrap_or_default();
+    let group = shown_group(s);
     let was = channel_ids(s);
     let end = s.edit().add_channel(Channel { group, ..channel }).ok_or_else(rack_full)?;
     // `at` gives it a row among the others: they move down to make room.

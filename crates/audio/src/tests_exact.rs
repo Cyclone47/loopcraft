@@ -67,8 +67,10 @@ fn effect(kind: PluginKind) -> u64 {
 /// transport: they now come in over the first 20 ms the song plays (0x7525_d576_8246_e15b and
 /// 0xa31e_6bf0_cbea_c763). And again when the Envelope Controller joined the effects: it is one
 /// more in the list, and the stress project hands its tracks their effects by place in that list.
-/// With it left out of the list, the Lo-Fi's values still hold.
-const INSTRUMENTS: u64 = 0x1003_0e9d_02fe_bf92;
+/// With it left out of the list, the Lo-Fi's values still hold. The instruments' was re-taken
+/// when the Slicer's mode gained a third choice (Markers): a quarter of the way up its range now
+/// cuts at the transients rather than into equal parts (before, 0x1003_0e9d_02fe_bf92).
+const INSTRUMENTS: u64 = 0x6887_8695_1993_cf36;
 const EFFECTS: u64 = 0x482f_b354_a8f7_b577;
 const STRESS: u64 = 0x4c99_f9e5_a00a_c46f;
 

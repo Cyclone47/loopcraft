@@ -69,14 +69,14 @@ fn step_mask(notes: &[Note]) -> Option<u64> {
 }
 
 /// How many step buttons a row of `pattern` has: one per sixteenth of its length, up to [`MAX_STEPS`].
-fn steps_of(project: &Project, pattern: usize) -> u32 {
+pub(crate) fn steps_of(project: &Project, pattern: usize) -> u32 {
     (project.pattern_len(pattern) / STEP).clamp(1, MAX_STEPS)
 }
 
-/// Whether the rack can edit a row's `notes` in `pattern` as steps: they are steps (see
-/// [`step_mask`]) and each falls on a step button the row has.
-pub(crate) fn fits(project: &Project, pattern: usize, notes: &[Note]) -> bool {
-    let steps = steps_of(project, pattern);
+/// Whether the rack can edit a row's `notes` as steps on a row of `steps` buttons (see
+/// [`steps_of`], worked out once per pattern): they are steps (see [`step_mask`]) and each falls
+/// on a button the row has.
+pub(crate) fn fits(steps: u32, notes: &[Note]) -> bool {
     step_mask(notes).is_some() && notes.iter().all(|n| n.start / STEP < steps)
 }
 
@@ -902,6 +902,24 @@ mod tests {
     use super::*;
     use crate::ControlRequest;
     use serde_json::Value;
+
+    #[test]
+    fn the_rack_edits_notes_that_are_steps_on_the_buttons_a_row_has() {
+        let mut project = Project::default();
+        // An empty pattern is a bar long: sixteen buttons a row.
+        let steps = steps_of(&project, 0);
+        assert_eq!(steps, 16);
+        let at = |step: u32| Note { start: step * STEP, len: STEP, ..Note::default() };
+        assert!(fits(steps, &[]) && fits(steps, &[at(0), at(15)]));
+        assert!(!fits(steps, &[at(16)]), "past the last button");
+        assert!(!fits(steps, &[Note { len: 2 * STEP, ..at(0) }]), "longer than a step");
+        // A note past the bar makes the pattern longer, and the row with it.
+        project.patterns[0].notes.insert(1, vec![at(16)]);
+        let steps = steps_of(&project, 0);
+        assert_eq!(steps, 32);
+        assert!(fits(steps, &[at(16)]));
+        assert_eq!(steps_of(&project, 99), 16, "a pattern that is not there has a bar's worth");
+    }
 
     #[test]
     fn the_row_lights_follow_the_notes_under_the_playhead() {

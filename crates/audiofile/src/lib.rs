@@ -114,9 +114,19 @@ impl WavFormat {
 
 /// Encodes a RIFF/WAVE file using craft-libs. PCM samples are clipped to full scale.
 pub fn encode_wav(buf: &AudioBuffer, format: WavFormat) -> Vec<u8> {
+    try_encode_wav(buf, format).unwrap_or_default()
+}
+
+/// [`encode_wav`], saying why there is no file (an empty buffer, an encoder that failed) instead
+/// of giving none.
+pub fn try_encode_wav(buf: &AudioBuffer, format: WavFormat) -> Result<Vec<u8>, Error> {
     let craft_buf = CraftAudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels.clone() };
     let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(format.to_bit_depth()).with_dither(false);
-    craft_audio::encode(&craft_buf, &opts).unwrap_or_default()
+    let bytes = craft_audio::encode(&craft_buf, &opts)?;
+    if bytes.is_empty() {
+        return Err(Error::Encode("the encoder gave no file".into()));
+    }
+    Ok(bytes)
 }
 
 /// Encodes audio as FLAC using craft-libs. `bits` is the bit depth (16 or 24).
@@ -226,6 +236,12 @@ pub fn parse_sf2(bytes: &[u8]) -> Result<loopcraft_dsp::SoundFont, Error> {
     Ok(loopcraft_dsp::SoundFont { name: font.name, pool: std::sync::Arc::new(pool), presets })
 }
 
+/// Cue points of WAV files: the markers a file holds ([`wav_markers`]), and a file with markers
+/// written in ([`mark_wav`]).
+pub mod cue;
+
+pub use cue::{mark_wav, wav_markers};
+
 /// A minimal ZIP container reader/writer, delegated to [`craft_zip`]. The reader treats every byte
 /// as hostile: offsets and sizes are checked against the file, checksums are verified, and an entry
 /// whose name could leave the folder it is unpacked into (`..`, an absolute path, a drive letter,
@@ -259,6 +275,12 @@ mod tests {
             let worst = src.channels.iter().flatten().zip(back.channels.iter().flatten()).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
             assert!(worst <= tolerance, "{format:?}: {worst}");
         }
+    }
+
+    #[test]
+    fn the_fallible_encoder_says_why_there_is_no_file() {
+        assert_eq!(try_encode_wav(&tone(), WavFormat::Float32).ok(), Some(encode_wav(&tone(), WavFormat::Float32)));
+        assert!(try_encode_wav(&AudioBuffer::default(), WavFormat::Float32).is_err());
     }
 
     #[test]

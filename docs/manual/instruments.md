@@ -134,8 +134,13 @@ your own. [Parameters](_generated/instruments.md#soundfont-player).
 
 ## Slicer
 
-Cuts a loop into slices, at equal parts or at its hits, and puts one slice on each key. Its window
-shows the loop like the Sampler's. The command *Slices to pattern* (`slicer.toPattern`) writes the
+Cuts a loop into slices, at equal parts, at its hits or at its markers, and puts one slice on each
+key. Its window shows the loop like the Sampler's. *Markers* cuts at the cue points a WAV file holds
+(many audio editors and sample packs write them; the audio editor's **To slicer** does too), and at
+the hits when the file has none. The keys from C5 up hold 68 slices: a file with more markers than
+that plays the rest of the sample, past the 67th marker, as its last slice. Automation curves and
+controllers move *Slice at* between Equal parts and Transients only, so the curves and links of
+older projects pick what they always picked; Markers is chosen in the Slicer's window. The command *Slices to pattern* (`slicer.toPattern`) writes the
 slices into the selected pattern as notes, in order, so the pattern plays the loop and you can
 rearrange it. [Parameters](_generated/instruments.md#slicer).
 

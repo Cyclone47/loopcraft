@@ -278,6 +278,126 @@ fn the_envelope_and_the_markers_ride_along_and_markers_make_pads() {
 }
 
 #[test]
+fn markers_make_a_slicer_on_a_file_that_keeps_them() {
+    let (mut s, dir, i) = session("slicer");
+    let (before, rack) = (s.project.clone(), s.project.channels.len());
+    assert!(s.execute("audio.markersToSlicer", &json!({})).is_err(), "nothing is marked");
+    run(&mut s, "audio.marker", json!({"at": 0}));
+    run(&mut s, "audio.marker", json!({"at": 8000}));
+    assert!(s.execute("audio.markersToSlicer", &json!({})).is_err(), "markers at the ends start no slice");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 0);
+    run(&mut s, "audio.marker", json!({"clear": true}));
+    for at in [3000, 5000, 7000] {
+        run(&mut s, "audio.marker", json!({"at": at}));
+    }
+    // An edit not yet applied moves the markers along, and is heard in the slices.
+    run(&mut s, "audio.op", json!({"op": "delete", "from": 0, "to": 1000}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    let channel = made["channel"].as_u64().unwrap() as usize;
+    let slicer = &s.project.channels[channel];
+    let path = made["path"].as_str().unwrap().to_string();
+    assert_eq!(
+        (slicer.plugin.kind, slicer.plugin.get(loopcraft_project::slicer::MODE), slicer.plugin.sample.as_str()),
+        (PluginKind::Slicer, 2.0, path.as_str())
+    );
+    assert_eq!((made["slices"].as_u64(), s.channel, s.project.channels.len()), (Some(4), channel, rack + 1));
+    assert!(path.ends_with("vocal slices 1.wav") && files(&dir) == 1, "{path}");
+    // The edit stays in the editor, and the sampler keeps its file.
+    assert!(s.project.channels[i].plugin.sample == "vocal.wav" && s.editor_pending());
+    assert_eq!(**s.sample(&path).unwrap(), shown(&s));
+    assert_eq!(s.slice_frames(&s.project.channels[channel].plugin), [(0, 2000), (2000, 4000), (4000, 6000), (6000, 7000)]);
+    // The markers are in the file: read again, it is cut the same.
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(loopcraft_audiofile::wav_markers(&bytes), [2000, 4000, 6000]);
+    let mut fresh = Session::default();
+    fresh.execute("channel.add", &json!({"kind": "slicer", "sample": path})).unwrap();
+    fresh.execute("channel.param", &json!({"param": "mode", "value": 2})).unwrap();
+    assert_eq!(fresh.slice_frames(&fresh.project.channels[fresh.channel].plugin).len(), 4);
+    assert_eq!(run(&mut s, "slicer.toPattern", json!({}))["slices"].as_u64(), Some(4));
+    // One undo step takes the new channel away.
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.channels.len(), rack);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_slicer_from_markers_keeps_peaks_over_full_scale_and_joins_the_group_shown() {
+    let (mut s, dir, i) = session("slicer-float");
+    // A float file's peaks over full scale, as the bank has them.
+    let loud: Vec<f32> = (0..8000).map(|n| (n as f32 * 0.05).sin() * 1.5).collect();
+    s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![loud.clone()] });
+    // The rack shows one group: the new channel is filed under it, so it shows as it is selected.
+    std::sync::Arc::make_mut(&mut s.project).channels[i].group = "Vox".into();
+    s.view.rack.filter = Some("Vox".into());
+    run(&mut s, "audio.marker", json!({"at": 4000}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    assert_eq!(s.project.channels[made["channel"].as_u64().unwrap() as usize].group, "Vox");
+    // Read back from the file: the same samples, peaks and all, and the cue.
+    let bytes = std::fs::read(made["path"].as_str().unwrap()).unwrap();
+    assert_eq!(loopcraft_audiofile::wav_markers(&bytes), [4000]);
+    let back = loopcraft_audiofile::decode(bytes, Some("wav")).unwrap();
+    assert!(back.channels == [loud] && back.channels[0].iter().any(|x| *x > 1.4));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_slicer_file_too_large_to_load_again_is_foreseen_before_it_is_written() {
+    use crate::audioedit::float_wav_bytes;
+    // The estimate is never under what is written, and only headers' room over it.
+    for (frames, channels, cues) in [(1, 1, 1), (8000, 2, 3), (4001, 3, 67)] {
+        let audio = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; frames]; channels] };
+        let cued: Vec<usize> = (1..=cues).collect();
+        let written =
+            loopcraft_audiofile::mark_wav(loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Float32), &cued).unwrap().len() as u64;
+        let foreseen = float_wav_bytes(frames, channels, cues);
+        assert!(foreseen >= written && foreseen - written <= 1024, "{frames}×{channels}, {cues} cues: {written} written, {foreseen} foreseen");
+    }
+    // Half an hour of four channels at 96 kHz: under 2 GiB as 24-bit PCM, over it as float.
+    let limit = crate::MAX_FILE_BYTES;
+    assert!(float_wav_bytes(30 * 60 * 96_000, 4, 3) > limit && 30 * 60 * 96_000 * 4 * 3 < limit);
+    assert!(float_wav_bytes((limit / 8 - 1024) as usize, 2, 67) <= limit && float_wav_bytes(usize::MAX, 2, 0) > limit);
+}
+
+#[test]
+fn a_slicer_file_is_refused_for_too_many_frames_or_bytes_and_never_written_empty() {
+    use crate::audioedit::{float_wav_bytes, slices_file_unfit};
+    let most = loopcraft_audiofile::MAX_FRAMES;
+    // An hour of mono resampled from 48 to 96 kHz: under the byte limit, over the decoder's frames.
+    let hour = 3600 * 96_000;
+    assert!(float_wav_bytes(hour, 1, 3) < crate::MAX_FILE_BYTES);
+    assert!(slices_file_unfit(hour, 1, 3).is_some_and(|why| why.contains("frames")));
+    assert!(slices_file_unfit(most + 1, 1, 0).is_some() && slices_file_unfit(most, 1, 67).is_none());
+    assert!(slices_file_unfit(most, 4, 3).is_some_and(|why| why.contains("MB")));
+    assert_eq!(slices_file_unfit(8000, 2, 3), None);
+    // Audio the encoder makes nothing of is an error, and no file is left behind.
+    let (s, dir, _) = session("slicer-empty");
+    let made = s.keep_marked_wav(&AudioBuffer::default(), &[1], loopcraft_audiofile::WavFormat::Float32, |n| format!("empty {n}.wav"));
+    assert!(made.is_err() && files(&dir) == 0, "{made:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_more_markers_go_to_a_slicer_than_it_has_keys_for() {
+    let (mut s, dir, _) = session("slicer-keys");
+    let keys = loopcraft_audio::SLICE_KEYS;
+    for n in 1..=keys {
+        run(&mut s, "audio.marker", json!({"at": n * 100}));
+    }
+    // One marker too many is refused before any file is written.
+    let (before, refused) = (s.project.clone(), s.execute("audio.markersToSlicer", &json!({})));
+    assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("68 slices at most")), "{refused:?}");
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project) && files(&dir) == 0);
+    // As many as there are keys for: a slice on every key, the last to the end.
+    run(&mut s, "audio.marker", json!({"remove": keys - 1}));
+    let made = run(&mut s, "audio.markersToSlicer", json!({}));
+    let slicer = &s.project.channels[made["channel"].as_u64().unwrap() as usize].plugin;
+    let frames = s.slice_frames(slicer);
+    assert_eq!((made["slices"].as_u64(), frames.last().copied()), (Some(keys as u64), Some(((keys - 1) * 100, 8000))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_tempo_of_a_loop_is_found_and_set_as_the_samplers_and_a_selection_is_measured() {
     let (mut s, dir, i) = session("tempo");
     // Four seconds at 8 kHz of clicks at 120 BPM, a weaker one between.

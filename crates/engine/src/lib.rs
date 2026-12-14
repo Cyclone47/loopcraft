@@ -533,7 +533,9 @@ impl Session {
                 if font {
                     loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
                 } else {
-                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_sample(path, buf))
+                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+                    let markers = loopcraft_audiofile::wav_markers(&bytes);
+                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
                 }
                 .map_err(|e| e.to_string())
             });
@@ -568,9 +570,22 @@ impl Session {
 
     /// Registers decoded audio under `name` (the web app and tests have no file system).
     pub fn add_sample(&mut self, name: &str, buf: AudioBuffer) {
+        self.add_marked_sample(name, buf, Vec::new());
+    }
+
+    /// [`Session::add_sample`] with the frames marked in the audio (a WAV file's cue points),
+    /// where a Slicer in Markers mode cuts it.
+    pub fn add_marked_sample(&mut self, name: &str, buf: AudioBuffer, mut markers: Vec<usize>) {
         let bank = Arc::make_mut(&mut self.bank);
         // The Slicer cuts at the transients: they are found here, once, not while notes play.
         bank.onsets.insert(name.to_string(), loopcraft_dsp::onsets(&buf).into());
+        markers.sort_unstable();
+        markers.dedup();
+        if markers.is_empty() {
+            bank.markers.remove(name);
+        } else {
+            bank.markers.insert(name.to_string(), markers.into());
+        }
         bank.insert(name.to_string(), Arc::new(buf));
     }
 
