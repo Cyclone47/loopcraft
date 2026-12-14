@@ -24,6 +24,17 @@ pub const COMMANDS: &[Command] = &[
 pub(crate) struct Restretch {
     wanted: Option<(Arc<Project>, Arc<SampleBank>)>,
     busy: bool,
+    /// What was made for a project the renderer no longer played when it was ready ([`commit`]):
+    /// the next is made from it, so that nothing is stretched or loaded twice.
+    spare: Option<Spare>,
+}
+
+/// What [`make`] made, at `rate`, and never handed over.
+struct Spare {
+    rate: f32,
+    stretched: Arc<Stretched>,
+    responses: Arc<Impulses>,
+    hosts: Arc<Hosts>,
 }
 
 /// Has the stretched copies and impulse responses `project` plays made and handed to `renderer`. Returns at once: the
@@ -46,33 +57,79 @@ pub(crate) fn restretch(queue: &Arc<Mutex<Restretch>>, renderer: &Arc<Mutex<Rend
 /// copies, never while one is made or freed.
 fn work(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>) {
     loop {
-        let (project, bank) = {
+        let (project, bank, spare) = {
             let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
             match q.wanted.take() {
-                Some(wanted) => wanted,
+                Some((project, bank)) => (project, bank, q.spare.take()),
                 None => {
                     q.busy = false;
                     return;
                 }
             }
         };
-        let (old, responses, loaded, rate) = {
-            let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
-            (r.stretched(), r.impulses(), r.hosts(), r.sample_rate())
-        };
-        let (made, responses) = (Arc::new(Stretched::build(&project, &bank, &old)), Arc::new(Impulses::build(&project, rate, &responses)));
-        let fresh = !loaded.fits(&project, rate);
-        let hosts = if fresh { Arc::new(Hosts::build(&project, rate, &loaded)) } else { loaded };
-        loopcraft_audio::hosted::set_live(&hosts);
-        // Plugins that were just loaded have said how late they are: the mixer's delays are planned
-        // again with that, off the renderer's lock like any staging.
-        let staged = fresh.then(|| renderer.lock().unwrap_or_else(PoisonError::into_inner).basis()).map(|basis| basis.stage(project.clone()));
-        let _replaced = {
-            let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
-            let unstaged = staged.map(|staged| r.install(staged));
-            (r.set_stretched(made), r.set_impulses(responses), r.set_hosts(hosts), unstaged)
-        };
+        let made = make(renderer, &project, &bank, spare);
+        commit(queue, renderer, made);
     }
+}
+
+/// What [`make`] made of `project` and `bank`, for the renderer at `rate`.
+struct Made {
+    project: Arc<Project>,
+    bank: Arc<SampleBank>,
+    rate: f32,
+    stretched: Arc<Stretched>,
+    responses: Arc<Impulses>,
+    hosts: Arc<Hosts>,
+    staged: Option<loopcraft_audio::Staged>,
+}
+
+/// Makes what `project` plays at the renderer's rate, without holding the renderer: from what
+/// the renderer has, or from `spare` when it was made at that rate.
+fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBank>, spare: Option<Spare>) -> Made {
+    let (old, responses, loaded, rate) = {
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        (r.stretched(), r.impulses(), r.hosts(), r.sample_rate())
+    };
+    let (old, responses, base) = match spare.filter(|spare| spare.rate == rate) {
+        Some(spare) => (spare.stretched, spare.responses, spare.hosts),
+        None => (old, responses, loaded.clone()),
+    };
+    let (stretched, responses) = (Arc::new(Stretched::build(project, bank, &old)), Arc::new(Impulses::build(project, bank, rate, &responses)));
+    let fresh = !loaded.fits(project, rate);
+    let hosts = if fresh { Arc::new(Hosts::build(project, rate, &base)) } else { loaded };
+    // Plugins that were just loaded have said how late they are: the mixer's delays are planned
+    // again with that, off the renderer's lock like any staging, and they are taken over with it.
+    let basis = fresh.then(|| renderer.lock().unwrap_or_else(PoisonError::into_inner).basis());
+    let staged = basis.map(|basis| basis.stage_hosted(project.clone(), hosts.clone()));
+    Made { project: project.clone(), bank: bank.clone(), rate, stretched, responses, hosts, staged }
+}
+
+/// Hands what was made to the renderer, unless it was made for what the renderer no longer
+/// plays: the output changed rate meanwhile (a device opened again, its plugins loaded again for
+/// it), or a command (an undo, say) put another project or bank in, or the staging was made from
+/// what the renderer has no longer ([`Renderer::current`]). Then nothing of it is played; what the
+/// renderer plays now is made instead, from it, when that asks for anything.
+fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, made: Made) {
+    let _replaced = {
+        let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        let superseded = r.sample_rate() != made.rate || !Arc::ptr_eq(&r.project(), &made.project) || !Arc::ptr_eq(&r.bank(), &made.bank);
+        if superseded || made.staged.as_ref().is_some_and(|staged| !r.current(staged)) {
+            let (project, bank, stretched, impulses, hosts, rate) = (r.project(), r.bank(), r.stretched(), r.impulses(), r.hosts(), r.sample_rate());
+            drop(r);
+            if stretched.fits(&project, &bank) && impulses.fits(&project, &bank) && hosts.fits(&project, rate) {
+                return;
+            }
+            let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+            // A newer request, if one came meanwhile, is the one that counts.
+            q.wanted.get_or_insert((project, bank));
+            q.spare = Some(Spare { rate: made.rate, stretched: made.stretched, responses: made.responses, hosts: made.hosts });
+            return;
+        }
+        let unstaged = made.staged.map(|staged| r.install(staged));
+        // The plugins the renderer plays are the live ones (taken over with the staging above
+        // when they are new).
+        (r.set_stretched(made.stretched), r.set_impulses(made.responses), unstaged, loopcraft_audio::hosted::set_live(&r.hosts()))
+    };
 }
 
 /// The slowest tempo a sample is given: the slowest a project plays at.
@@ -179,7 +236,7 @@ mod tests {
     #[test]
     fn a_convolution_reverb_gets_its_impulse_response_from_the_worker() {
         let mut s = Session::default();
-        assert!(s.with_renderer(|r| r.impulses()).fits(&s.project), "nothing to make without a reverb");
+        assert!(s.with_renderer(|r| r.impulses()).fits(&s.project, &s.bank()), "nothing to make without a reverb");
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "convolution"})).unwrap();
         let slot = s.project.mixer[1].effects.len() - 1;
         // A drag on the decay: every step asks, and what is left at the end is the last value's response alone.
@@ -188,13 +245,13 @@ mod tests {
         }
         let arrived = (0..2000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            s.with_renderer(|r| r.impulses()).fits(&s.project)
+            s.with_renderer(|r| r.impulses()).fits(&s.project, &s.bank())
         });
         assert!(arrived, "the impulse response never arrived");
         s.execute("mixer.removeEffect", &json!({"insert": 1, "slot": slot})).unwrap();
         assert!((0..2000).any(|_| {
             std::thread::sleep(std::time::Duration::from_millis(5));
-            s.with_renderer(|r| r.impulses()).fits(&Project::default())
+            s.with_renderer(|r| r.impulses()).fits(&Project::default(), &s.bank())
         }));
     }
 
@@ -235,5 +292,94 @@ mod tests {
             }
         }
         assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    }
+
+    #[test]
+    fn what_was_made_for_the_rate_before_the_output_changed_is_not_handed_over() {
+        let (project, bank) = (with_plugin(8), Arc::new(SampleBank::new()));
+        let renderer = Mutex::new(Renderer::new(project.clone(), bank.clone(), 44100.0));
+        let queue = Mutex::new(Restretch::default());
+        // The worker makes what a command asks for at 44.1 kHz...
+        let made = make(&renderer, &project, &bank, None);
+        // ...while the output device opens at 48 kHz, its plugins loaded again for it...
+        {
+            let mut r = renderer.lock().unwrap();
+            let staged = r.basis().retune(48000.0);
+            drop(r.install(staged));
+        }
+        let opened = renderer.lock().unwrap().hosts();
+        // ...so what it made, for 44.1 kHz, is not handed over; the opening made all the project
+        // asks for at 48 kHz, so nothing is asked for again.
+        assert_eq!(made.hosts.rate(), 44100.0);
+        commit(&queue, &renderer, made);
+        let r = renderer.lock().unwrap();
+        assert!(Arc::ptr_eq(&r.hosts(), &opened), "the plugins stay those loaded at 48 kHz");
+        assert!(queue.lock().unwrap().wanted.is_none() && r.hosts().fits(&project, 48000.0) && r.impulses().rate() == 48000.0);
+    }
+
+    #[test]
+    fn a_request_made_again_after_a_change_of_rate_is_made_for_the_new_one() {
+        let bank = Arc::new(SampleBank::new());
+        let renderer = Mutex::new(Renderer::new(Arc::new(Project::default()), bank.clone(), 44100.0));
+        let queue = Mutex::new(Restretch::default());
+        // A plugin is added, the worker loads it at 44.1 kHz, and the device opens at 48 kHz
+        // before the plugins of another edit are made: those are made at 48 kHz.
+        let added = with_plugin(8);
+        renderer.lock().unwrap().set_project(added.clone());
+        let made = make(&renderer, &added, &bank, None);
+        renderer.lock().unwrap().set_sample_rate(48000.0);
+        let other = with_plugin(11);
+        renderer.lock().unwrap().set_project(other.clone());
+        commit(&queue, &renderer, made);
+        assert!(queue.lock().unwrap().wanted.is_some());
+        work(&queue, &renderer);
+        let r = renderer.lock().unwrap();
+        assert!(queue.lock().unwrap().wanted.is_none() && r.hosts().rate() == 48000.0 && r.hosts().fits(&other, 48000.0));
+    }
+
+    /// The default project with an installed instrument of `uid` on its first channel.
+    fn with_plugin(uid: u64) -> Arc<Project> {
+        let mut p = Project::default();
+        p.channels[0].plugin = loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { id: "synth".into(), uid, ..Default::default() }, true);
+        Arc::new(p)
+    }
+
+    #[test]
+    fn what_was_made_for_a_project_an_undo_took_back_is_not_handed_over() {
+        let (before, bank) = (Arc::new(Project::default()), Arc::new(SampleBank::new()));
+        let renderer = Mutex::new(Renderer::new(before, bank.clone(), 44100.0));
+        let queue = Mutex::new(Restretch::default());
+        // A command adds an installed instrument, and the worker loads it...
+        let added = with_plugin(9);
+        renderer.lock().unwrap().set_project(added.clone());
+        let made = make(&renderer, &added, &bank, None);
+        assert!(made.hosts.fits(&added, 44100.0));
+        // ...while an undo takes it back: what was loaded for it is not played.
+        let undone = Arc::new(Project::default());
+        renderer.lock().unwrap().set_project(undone.clone());
+        commit(&queue, &renderer, made);
+        let r = renderer.lock().unwrap();
+        assert!(Arc::ptr_eq(&r.project(), &undone), "the project stays the one the undo put back");
+        assert!(r.hosts().failure(9).is_none() && r.hosts().fits(&undone, 44100.0));
+        assert!(queue.lock().unwrap().wanted.is_none(), "nothing is left to make for it");
+    }
+
+    #[test]
+    fn what_the_renderer_plays_instead_is_made_when_it_needs_plugins_of_its_own() {
+        let bank = Arc::new(SampleBank::new());
+        let renderer = Mutex::new(Renderer::new(Arc::new(Project::default()), bank.clone(), 44100.0));
+        let queue = Mutex::new(Restretch::default());
+        let added = with_plugin(9);
+        renderer.lock().unwrap().set_project(added.clone());
+        let made = make(&renderer, &added, &bank, None);
+        // Another command puts in a project with another instrument meanwhile.
+        let other = with_plugin(10);
+        renderer.lock().unwrap().set_project(other.clone());
+        commit(&queue, &renderer, made);
+        assert!(renderer.lock().unwrap().hosts().failure(10).is_none());
+        work(&queue, &renderer);
+        let r = renderer.lock().unwrap();
+        assert!(Arc::ptr_eq(&r.project(), &other) && r.hosts().failure(10).is_some() && r.hosts().failure(9).is_none());
+        assert!(queue.lock().unwrap().wanted.is_none() && r.hosts().fits(&other, 44100.0));
     }
 }

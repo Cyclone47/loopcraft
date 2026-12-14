@@ -710,7 +710,10 @@ fn nudge_channel(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let len = s.project.channels.len();
     let to = if up { i.checked_sub(1) } else { Some(i + 1).filter(|j| *j < len) };
     let Some(to) = to.filter(|_| i < len) else { return Err(Error::BadParam("the channel is already at that end of the rack".into())) };
-    s.edit().channels.swap(i, to);
+    let was = crate::commands::channel_ids(s);
+    let project = s.edit();
+    project.channels.swap(i, to);
+    project.follow_channels(&was);
     s.channel = to;
     Ok(json!({"channel": to}))
 }

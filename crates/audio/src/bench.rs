@@ -124,7 +124,7 @@ pub(super) fn plugin(kind: PluginKind, turned: Option<f32>) -> Plugin {
 pub(super) fn solo(plugin: Plugin) -> Arc<Project> {
     let kind = plugin.kind;
     let mut p = Project { channels: Vec::new(), ..Project::default() };
-    let ch = p.add_channel(Channel { plugin, volume: 0.2, insert: 1, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 0.2, insert: 1, ..Channel::default() }).unwrap();
     let notes = (0..4).flat_map(|beat| chord(kind, 8).map(move |key| Note { key, start: beat * PPQ, len: PPQ - 6, ..Note::default() }));
     p.patterns[0].notes.insert(p.channels[ch].id, notes.collect());
     Arc::new(p)
@@ -147,7 +147,7 @@ pub(super) fn one_effect(plugin: Plugin, sr: u32) -> (fx::FxChain, Impulses, Vec
     let slots = vec![EffectSlot { plugin, ..EffectSlot::default() }];
     let mut p = Project::default();
     p.mixer[1].effects = slots.clone();
-    (fx::FxChain::new(&slots, sr as f32), Impulses::build(&p, sr as f32, &Impulses::default()), slots)
+    (fx::FxChain::new(&slots, sr as f32), Impulses::build(&p, &SampleBank::new(), sr as f32, &Impulses::default()), slots)
 }
 
 /// Runs `chain` over the next `block` frames of `input` (from `at`, round and round), keyed by
@@ -174,7 +174,7 @@ pub(super) fn feed(
     *at += frames;
     let [l, r, kl, kr] = bufs;
     let key = [std::mem::take(kl), std::mem::take(kr)];
-    chain.process_at(slots, l, r, &key, impulses, &crate::Hosts::default(), sr as f32, 120.0, song);
+    chain.process_at(slots, l, r, &key, impulses, &crate::Hosts::default(), &[], sr as f32, 120.0, song);
     let [kl2, kr2] = key;
     (*kl, *kr) = (kl2, kr2);
 }
@@ -195,7 +195,7 @@ pub(super) fn stress() -> Arc<Project> {
         if i % 7 == 0 {
             assert!(ch.settings.set("echoes", 2.0) && ch.settings.set("echo_pan", 0.5));
         }
-        let ch = p.add_channel(ch);
+        let ch = p.add_channel(ch).unwrap();
         // A three-note chord every half bar, each channel a sixteenth after the one before.
         let starts = (0..8u32).map(|n| n * 2 * PPQ + (i as u32 % 4) * STEP);
         let notes = starts.flat_map(|start| chord(kind, 3).map(move |key| Note { key: key + (i % 3) as u8, start, len: PPQ, ..Note::default() }));

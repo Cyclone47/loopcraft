@@ -44,8 +44,9 @@
 //! A text field that is typed in keeps everything but the shortcuts with Ctrl. Escape (or a click
 //! anywhere else) lets go of the focus and gives Space and the rest back. Two things with the
 //! keyboard take more, and say so: an open menu takes the bare letters (they jump to its
-//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier) but
-//! leaves Space to the transport, since it has nothing to press.
+//! entries), and a canvas takes the keys of its cursor ([`CANVAS_KEYS`], with any modifier; for
+//! the piano roll the arrows and the combinations of its grid commands, [`Focus::canvas_with`])
+//! but leaves Space to the transport, since it has nothing to press.
 //!
 //! What a screen reader hears is written into egui's AccessKit tree by `hit` ([`describe`]) and
 //! refined by the helpers and call sites that know more ([`crate::widgets::access`]). All of it
@@ -147,6 +148,9 @@ struct Go {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Menu {
     Item,
+    /// A row of a list in a menu that makes only the rows in sight ([`crate::widgets::list_item`]):
+    /// the list moves the keyboard along itself with Up, Down, Home and End, to rows not laid out.
+    Row,
     /// It opens a submenu.
     Sub,
     /// A title of the menu bar.
@@ -167,6 +171,14 @@ struct Entry {
 /// The keys a canvas with the keyboard takes, with whatever modifiers are held.
 pub const CANVAS_KEYS: [Key; 11] =
     [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Insert, Key::Delete, Key::Backspace, Key::Plus, Key::Equals, Key::Minus];
+/// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
+const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+
+/// Whether a key pressed with `held` is the combination `pattern` holds: Ctrl, Shift and Alt
+/// each as the combination has them (Ctrl is Cmd on macOS).
+pub fn same_held(pattern: Modifiers, held: Modifiers) -> bool {
+    (pattern.command, pattern.shift, pattern.alt) == (held.command, held.shift, held.alt)
+}
 
 /// The Tab stops whose last cell is remembered.
 const KEPT: usize = 64;
@@ -248,6 +260,10 @@ pub struct Focus {
     canvas: Option<Id>,
     canvas_next: Option<Id>,
     keys: Vec<(Modifiers, Key)>,
+    /// The combinations of the commands of the canvas that has the keyboard ([`Focus::canvas_with`]);
+    /// `None` for one that takes [`CANVAS_KEYS`] whatever is held with them.
+    canvas_takes: Option<Vec<egui::KeyboardShortcut>>,
+    canvas_takes_next: Option<Vec<egui::KeyboardShortcut>>,
 }
 
 fn popup() -> Id {
@@ -346,15 +362,21 @@ impl Focus {
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
         self.canvas = self.canvas_next.take().filter(|id| Some(*id) == at);
+        self.canvas_takes = self.canvas_takes_next.take();
         self.keys.clear();
         if let Some(entry) = self.entries_last.iter().copied().find(|entry| Some(entry.id) == in_menu) {
             self.menu_keys(ctx, entry);
         } else if self.canvas.is_some() {
-            // The keys of its cursor are the canvas's whatever is held with them: no shortcut gets them.
-            let keys = &mut self.keys;
+            // The keys of its cursor are the canvas's whatever is held with them, and so are the
+            // combinations of its commands: no shortcut gets them.
+            let (keys, takes) = (&mut self.keys, &self.canvas_takes);
+            let taken = |key: &Key, modifiers: &Modifiers| match takes {
+                None => CANVAS_KEYS.contains(key),
+                Some(takes) => ARROWS.contains(key) || takes.iter().any(|s| s.logical_key == *key && same_held(s.modifiers, *modifiers)),
+            };
             ctx.input_mut(|i| {
                 i.events.retain(|event| match event {
-                    Event::Key { key, pressed: true, modifiers, .. } if CANVAS_KEYS.contains(key) => {
+                    Event::Key { key, pressed: true, modifiers, .. } if taken(key, modifiers) => {
                         keys.push((*modifiers, *key));
                         false
                     }
@@ -631,6 +653,7 @@ impl Focus {
             }
             (Menu::Bar, Key::ArrowDown | Key::ArrowUp) => self.open_bar(ctx, on),
             (Menu::Bar, _) => used = false,
+            (Menu::Row, Key::ArrowDown | Key::ArrowUp | Key::Home | Key::End) => used = false,
             (_, Key::ArrowDown) => focus(step(&level, at, 1)),
             (_, Key::ArrowUp) => focus(step(&level, at, -1)),
             (_, Key::Home) => focus(level.first().copied()),
@@ -705,6 +728,16 @@ impl Focus {
         let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
         std::mem::take(&mut self.keys)
+    }
+
+    /// [`Self::canvas`] for a grid whose keys are commands that can be rebound: it takes the
+    /// arrows (whatever is held with them) and the combinations in `takes` exactly, and leaves
+    /// every other key to the shortcuts.
+    pub fn canvas_with(&mut self, ui: &Ui, resp: &Response, takes: Vec<egui::KeyboardShortcut>) -> Vec<(Modifiers, Key)> {
+        if self.at == Some(resp.id) {
+            self.canvas_takes_next = Some(takes);
+        }
+        self.canvas(ui, resp)
     }
 
     /// Whether a canvas has the keyboard: Space is not its own, and plays.
@@ -927,12 +960,18 @@ pub fn beat_place(tick: u32, beat: u32, bar: u32) -> String {
 /// Where `tick` is and how long `len` ticks are, in the words of the grid: `bar 2 step 5, 2 steps`.
 pub fn place(tick: u32, len: u32, bar: u32) -> String {
     let (bar, step) = (bar.max(1), loopcraft_project::STEP);
-    let long = match len {
-        len if len % bar == 0 => format!("{} bars", len / bar),
-        len if len % step == 0 => format!("{} steps", len / step),
-        len => format!("{len} ticks"),
+    format!("bar {} step {}, {}", tick / bar + 1, tick % bar / step + 1, length(len, bar))
+}
+
+/// How long `len` ticks are, in the words of the grid: `2 bars`, `3 steps`, `5 ticks`.
+pub fn length(len: u32, bar: u32) -> String {
+    let (bar, step) = (bar.max(1), loopcraft_project::STEP);
+    let (count, unit) = match len {
+        len if len % bar == 0 => (len / bar, "bar"),
+        len if len % step == 0 => (len / step, "step"),
+        len => (len, "tick"),
     };
-    format!("bar {} step {}, {long}", tick / bar + 1, tick % bar / step + 1)
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -956,23 +995,43 @@ mod tests {
         rig.frames(8);
     }
 
+    /// The control a screen reader finds by its role and name; `Kick, channel 1 › Step 5` is the
+    /// control named `Step 5` in the group named `Kick, channel 1`.
+    fn find<'a>(rig: &'a Rig, role: Role, label: &'a str) -> egui_kittest::Node<'a> {
+        match label.split_once(" › ") {
+            Some((group, label)) => rig.h.get_by_role_and_label(Role::Group, group).get_by_role_and_label(role, label),
+            None => rig.h.get_by_role_and_label(role, label),
+        }
+    }
+
     /// Puts the keyboard on a control the way a screen reader does.
     fn focus(rig: &mut Rig, role: Role, label: &str) {
-        rig.h.get_by_role_and_label(role, label).focus();
+        find(rig, role, label).focus();
         rig.frames(3);
     }
 
-    /// The name of the control that has the keyboard, as a screen reader says it.
+    /// The name of the control that has the keyboard, as a screen reader says it: after the name
+    /// of the group it is in, if it is in one (`Kick, channel 1 › Step 5`).
     fn focused(rig: &Rig) -> String {
-        rig.h.query_by(|node| node.is_focused() && node.role() != Role::Window).and_then(|node| node.accesskit_node().label()).unwrap_or_default()
+        let Some(node) = rig.h.query_by(|node| node.is_focused() && node.role() != Role::Window) else { return String::new() };
+        let node = node.accesskit_node();
+        let label = node.label().unwrap_or_default();
+        let mut up = node.parent();
+        while let Some(parent) = up {
+            if parent.role() == Role::Group {
+                return format!("{} › {label}", parent.label().unwrap_or_default());
+            }
+            up = parent.parent();
+        }
+        label
     }
 
     fn toggled(rig: &Rig, role: Role, label: &str) -> Option<Toggled> {
-        rig.h.get_by_role_and_label(role, label).accesskit_node().toggled()
+        find(rig, role, label).accesskit_node().toggled()
     }
 
     fn click(rig: &mut Rig, role: Role, label: &str) {
-        rig.h.get_by_role_and_label(role, label).click_accesskit();
+        find(rig, role, label).click_accesskit();
         rig.frames(4);
     }
 
@@ -990,19 +1049,19 @@ mod tests {
         click(&mut rig, Role::Button, "Stop");
         assert!(!rig.app().transport.playing);
 
-        // A step of the rack says whose it is and whether it is on.
-        let step = "Kick, channel 1, step 5";
+        // A step of the rack is in its row's group, and says whether it is on.
+        let step = "Kick, channel 1 › Step 5";
         assert_eq!(toggled(&rig, Role::Button, step), Some(Toggled::False));
         click(&mut rig, Role::Button, step);
         assert_eq!(toggled(&rig, Role::Button, step), Some(Toggled::True));
         let project = rig.app().session.project.clone();
         assert_eq!(project.patterns[0].notes[&project.channels[0].id][0].start, 4 * TICKS);
         // A light is a switch; its hit area is no smaller than the least there is room for.
-        assert_eq!(toggled(&rig, Role::Switch, "Kick, audible"), Some(Toggled::True));
+        assert_eq!(toggled(&rig, Role::Switch, "Kick, channel 1 › Audible"), Some(Toggled::True));
         assert!(rig.rect("rack.0.mute").size().min_elem() >= crate::widgets::MIN_HIT);
 
         // A mixer fader is a slider that reads in decibels, and takes a step when asked to.
-        let fader = rig.h.get_by_role_and_label(Role::Slider, "Insert 1, volume");
+        let fader = find(&rig, Role::Slider, "Insert 1 › Volume");
         assert_eq!(
             (fader.value().as_deref(), fader.accesskit_node().numeric_value(), fader.accesskit_node().max_numeric_value()),
             (Some("+0.0 dB"), Some(80.0), Some(100.0))
@@ -1010,10 +1069,10 @@ mod tests {
         let (target_node, target_tree) = fader.accesskit_node().locate();
         rig.h.event(Event::AccessKitActionRequest(ActionRequest { action: Action::Increment, target_node, target_tree, data: None }));
         rig.frames(3);
-        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Insert 1, volume").value().as_deref(), Some("+0.2 dB"));
+        assert_eq!(find(&rig, Role::Slider, "Insert 1 › Volume").value().as_deref(), Some("+0.2 dB"));
 
         // The channel's button opens its instrument, whose knobs are sliders named by their parameter, with its value.
-        click(&mut rig, Role::Button, "Kick, channel 1");
+        click(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         let knob = loopcraft_project::PluginKind::DrumSynth.params().iter().find(|param| param.choices.is_empty()).unwrap();
         let knobs: Vec<_> = rig.h.query_all_by_role_and_label(Role::Slider, knob.name).collect();
         let told = knobs.first().unwrap_or_else(|| panic!("no slider called {}", knob.name));
@@ -1028,6 +1087,8 @@ mod tests {
 
         // The settings: a tab that says it is the one shown, switches that say how they stand, a button to close.
         assert!(rig.h.get_by_role_and_label(Role::Button, "General").accesskit_node().toggled() == Some(Toggled::True));
+        // A drop-down is told by its name, with the choice it shows as its value.
+        assert_eq!(rig.h.get_by_role_and_label(Role::ComboBox, "Interface scale").value().as_deref(), Some("Follow system (100%)"));
         assert_eq!(toggled(&rig, Role::Switch, "High contrast"), Some(Toggled::False));
         click(&mut rig, Role::Switch, "High contrast");
         assert!(toggled(&rig, Role::Switch, "High contrast") == Some(Toggled::True) && t::high_contrast() && t::TEXT() == egui::Color32::WHITE);
@@ -1035,6 +1096,12 @@ mod tests {
         assert!(!t::eases() && rig.h.ctx.global_style().animation_time == 0.0);
         rig.run("options.set", json!({"high_contrast": false, "reduce_motion": false}));
         assert!(!t::high_contrast() && t::eases());
+        // Set, it no longer follows the system; told so, it does again.
+        assert_eq!(toggled(&rig, Role::Switch, "Follow system for high contrast"), Some(Toggled::False));
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
+        assert!(toggled(&rig, Role::Switch, "Follow system for high contrast") == Some(Toggled::True) && prefs::stored().high_contrast.is_none());
+        click(&mut rig, Role::Switch, "Follow system for high contrast");
+        assert_eq!(prefs::stored().high_contrast, Some(false), "taken over as it stood");
         click(&mut rig, Role::Button, "Close");
         assert_eq!(rig.app().session.view.settings, None);
 
@@ -1050,12 +1117,12 @@ mod tests {
         // The editors are drawings: each says what is on it, and tells of what is in sight as items of a list.
         rig.run("view.pianoRoll", json!({"open": true}));
         rig.h.get_by_label("Piano roll, 1 notes of Kick in Pattern 1, 0 selected");
-        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 steps");
+        rig.h.get_by_role_and_label(Role::ListItem, "C5, bar 1 step 5, 1 step");
         rig.run("playlist.addClip", json!({"track": 1, "start": 0}));
         rig.h.state_mut().dock.top_tab = crate::Panel::Playlist;
         rig.frames(3);
         rig.h.get_by_label_contains("Playlist, 1 clips on");
-        rig.h.get_by_role_and_label(Role::ListItem, "Pattern 1, track 2, bar 1 step 1, 1 bars");
+        rig.h.get_by_role_and_label(Role::ListItem, "Pattern 1, track 2, bar 1 step 1, 1 bar");
     }
 
     #[test]
@@ -1106,18 +1173,18 @@ mod tests {
         press(&mut rig, none, Key::Delete);
         assert!((fader(&rig) - 0.8).abs() < 1e-4);
         let volume = |rig: &Rig| rig.app().session.project.channels[0].volume;
-        focus(&mut rig, Role::Slider, "Kick, volume");
+        focus(&mut rig, Role::Slider, "Kick, channel 1 › Volume");
         press(&mut rig, none, Key::End);
         assert_eq!(volume(&rig), 1.0);
         press(&mut rig, Modifiers::COMMAND, Key::ArrowDown);
-        assert!((volume(&rig) - 0.9).abs() < 1e-4 && focused(&rig) == "Kick, volume");
+        assert!((volume(&rig) - 0.9).abs() < 1e-4 && focused(&rig) == "Kick, channel 1 › Volume");
 
         // Elsewhere the arrows go to the neighbour: along a row of steps, and down to the next row.
-        focus(&mut rig, Role::Button, "Kick, channel 1, step 1");
+        focus(&mut rig, Role::Button, "Kick, channel 1 › Step 1");
         press(&mut rig, none, Key::ArrowRight);
-        assert_eq!(focused(&rig), "Kick, channel 1, step 2");
+        assert_eq!(focused(&rig), "Kick, channel 1 › Step 2");
         press(&mut rig, none, Key::ArrowDown);
-        assert_eq!(focused(&rig), "Clap, channel 2, step 2");
+        assert_eq!(focused(&rig), "Clap, channel 2 › Step 2");
         press(&mut rig, none, Key::Enter);
         let project = rig.app().session.project.clone();
         assert_eq!(project.patterns[0].notes[&project.channels[1].id][0].start, TICKS);
@@ -1136,20 +1203,20 @@ mod tests {
         assert_eq!(rig.app().focus.panel_at, Some((from + panels - 2) % panels + 1));
 
         // Shift+F10 opens the focused control's menu with the keyboard on its first entry; Escape closes it and goes back.
-        focus(&mut rig, Role::Button, "Kick, channel 1");
+        focus(&mut rig, Role::Button, "Kick, channel 1 › Open instrument");
         press(&mut rig, Modifiers::SHIFT, Key::F10);
         assert!(
             rig.has("rack.0.menu.rename")
                 && rig.h.get_by(|node| node.is_focused() && node.role() == Role::MenuItem).accesskit_node().label().as_deref() == Some("Rename…")
         );
         press(&mut rig, none, Key::Escape);
-        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1");
+        assert!(!rig.has("rack.0.menu.rename") && focused(&rig) == "Kick, channel 1 › Open instrument");
 
         // Enter opens the instrument and the keyboard goes into its window; Escape closes it and goes back.
         press(&mut rig, none, Key::Enter);
-        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.len() == 1 && !focused(&rig).is_empty() && focused(&rig) != "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         press(&mut rig, none, Key::Escape);
-        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1", "{}", focused(&rig));
+        assert!(rig.app().plugin_windows.is_empty() && focused(&rig) == "Kick, channel 1 › Open instrument", "{}", focused(&rig));
         // On a control of a docked panel Escape only lets go: the window in front closes at the next.
         press(&mut rig, none, Key::Enter);
         focus(&mut rig, Role::Button, "Stop");
@@ -1271,20 +1338,20 @@ mod tests {
         let mut rig = rig();
         let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
         // Tab from a row's controls goes to its steps, and from those to the next row: two stops a row.
-        focus(&mut rig, Role::Switch, "Kick, audible");
+        focus(&mut rig, Role::Switch, "Kick, channel 1 › Audible");
         press(&mut rig, none, Key::Tab);
         assert_eq!(at(&rig), "rack.0.step0");
         // Along the steps: Right a step, Ctrl+Right a beat; the step says where it is in its row.
         press(&mut rig, none, Key::ArrowRight);
         press(&mut rig, Modifiers::COMMAND, Key::ArrowRight);
         assert_eq!(at(&rig), "rack.0.step5");
-        let step = rig.h.get_by_role_and_label(Role::Button, "Kick, channel 1, step 6");
+        let step = find(&rig, Role::Button, "Kick, channel 1 › Step 6");
         assert_eq!(
             (step.accesskit_node().position_in_set(), step.accesskit_node().size_of_set(), step.accesskit_node().toggled()),
             (Some(6), Some(16), Some(Toggled::False))
         );
         press(&mut rig, none, Key::Space);
-        assert_eq!(toggled(&rig, Role::Button, "Kick, channel 1, step 6"), Some(Toggled::True));
+        assert_eq!(toggled(&rig, Role::Button, "Kick, channel 1 › Step 6"), Some(Toggled::True));
         // Home and End are the ends of the row, where the arrows stay; Down is the same step of the next row.
         press(&mut rig, none, Key::Home);
         assert_eq!(at(&rig), "rack.0.step0");
@@ -1323,7 +1390,7 @@ mod tests {
 
         // The mixer: Left and Right are the same control of the next strip, to the last one, which is scrolled to.
         let last = rig.app().session.project.mixer.len() - 1;
-        focus(&mut rig, Role::Slider, "Insert 1, volume");
+        focus(&mut rig, Role::Slider, "Insert 1 › Volume");
         press(&mut rig, none, Key::ArrowLeft);
         assert_eq!(at(&rig), "mixer.0.volume");
         for _ in 0..last {
@@ -1337,7 +1404,7 @@ mod tests {
         let before = gain(&rig);
         press(&mut rig, none, Key::ArrowUp);
         assert!(gain(&rig) > before && at(&rig) == format!("mixer.{last}.volume"));
-        focus(&mut rig, Role::Switch, &format!("Insert {last}, audible"));
+        focus(&mut rig, Role::Switch, &format!("Insert {last} › Audible"));
         press(&mut rig, none, Key::ArrowUp);
         assert_eq!(at(&rig), format!("mixer.{last}.select"));
         press(&mut rig, none, Key::ArrowLeft);
@@ -1349,8 +1416,13 @@ mod tests {
 
     /// (start, key, len) of the first channel's notes in the first pattern, in order.
     fn notes(rig: &Rig) -> Vec<(u32, u8, u32)> {
+        notes_of(rig, 0)
+    }
+
+    /// (start, key, len) of channel `channel`'s notes in the first pattern, in order.
+    fn notes_of(rig: &Rig, channel: usize) -> Vec<(u32, u8, u32)> {
         let project = &rig.app().session.project;
-        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[0].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
+        let mut notes: Vec<_> = project.patterns[0].notes.get(&project.channels[channel].id).into_iter().flatten().map(|n| (n.start, n.key, n.len)).collect();
         notes.sort_unstable();
         notes
     }
@@ -1419,6 +1491,174 @@ mod tests {
         assert_ne!(at(&rig), "piano.grid");
         press(&mut rig, none, Key::ArrowRight);
         assert_eq!(rig.app().piano.cursor, cursor);
+    }
+
+    #[test]
+    fn a_shift_range_after_a_written_note_was_moved_starts_where_the_cursor_is() {
+        let mut rig = rig();
+        let (none, shift, alt) = (Modifiers::NONE, Modifiers::SHIFT, Modifiers::ALT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Written at step 1 and moved two steps right, over the note at step 2 and past it.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, alt, Key::ArrowRight);
+        press(&mut rig, alt, Key::ArrowRight);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS), (2 * TICKS, 60, 2 * TICKS)]);
+        // Shift+Right selects from where the cursor stands, not from where the note was written: Delete spares the note between.
+        press(&mut rig, shift, Key::ArrowRight);
+        assert_eq!(rig.app().piano.selected.len(), 1);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
+    fn a_shift_range_does_not_follow_the_cursor_to_another_channel() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        rig.run("note.add", json!({"channel": 1, "start": TICKS, "key": 60, "len": TICKS}));
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // A range from step 1 to step 4 on the first channel.
+        for _ in 0..3 {
+            press(&mut rig, shift, Key::ArrowRight);
+        }
+        // On the next channel, Shift+Right selects from step 4 on, not back to step 1: Delete spares its note at step 2.
+        rig.run("channel.select", json!({"channel": 1}));
+        rig.frames(3);
+        press(&mut rig, shift, Key::ArrowRight);
+        assert!(rig.app().piano.selected.is_empty());
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes_of(&rig, 1), [(TICKS, 60, TICKS)]);
+    }
+
+    #[test]
+    fn overlapping_notes_are_edited_one_at_a_time_and_a_resize_at_its_limit_says_so() {
+        let mut rig = rig();
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        let grid = |rig: &Rig| rig.h.get_by_label_contains("Piano roll,").value().unwrap_or_default();
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Two notes two steps long, a step apart, overlap: Delete takes the one just written and leaves the other.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS), (TICKS, 60, 2 * TICKS)]);
+        press(&mut rig, none, Key::Delete);
+        assert_eq!(notes(&rig), [(0, 60, 2 * TICKS)]);
+        // Where both sound, Enter selects the one the cursor stands at the head of, alone.
+        press(&mut rig, none, Key::Insert);
+        press(&mut rig, none, Key::ArrowRight);
+        press(&mut rig, none, Key::ArrowLeft);
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(
+            (rig.app().piano.selected.clone(), grid(&rig)),
+            (vec![1], "1 note selected. C5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
+        // Shortened to a step, it can go no shorter, and the grid says so instead of claiming a change.
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Note 1 step long."), "{}", grid(&rig));
+        let steps = rig.app().session.history().0.len();
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+        assert_eq!((notes(&rig), rig.app().session.history().0.len()), (vec![(0, 60, 2 * TICKS), (TICKS, 60, TICKS)], steps));
+        // Of two selected, only the one that changed is counted.
+        press(&mut rig, shift, Key::ArrowLeft);
+        assert_eq!(rig.app().piano.selected.len(), 2);
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("1 note shortened."), "{}", grid(&rig));
+        press(&mut rig, none, Key::Minus);
+        assert!(grid(&rig).starts_with("Cannot shorten further."), "{}", grid(&rig));
+    }
+
+    #[test]
+    fn a_note_is_written_moved_resized_and_deleted_with_keys_alone_each_step_told_and_undone() {
+        let mut rig = rig();
+        let (none, alt, ctrl) = (Modifiers::NONE, Modifiers::ALT, Modifiers::COMMAND);
+        rig.run("view.pianoRoll", json!({"open": true}));
+        let grid = |rig: &Rig| rig.h.get_by_label_contains("Piano roll,").value().unwrap_or_default();
+        rig.h.get_by_label_contains("Piano roll,").focus();
+        rig.frames(3);
+        // Insert writes a note at the cursor, and the grid says so with where it is.
+        press(&mut rig, none, Key::Insert);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(0, 60, 2 * TICKS)], "Note added. C5, bar 1 beat 1, on a note 2 steps long, 1 selected".into()));
+        // Alt and the arrows move it a step or a semitone, with Ctrl a bar or an octave; the cursor goes along.
+        press(&mut rig, alt, Key::ArrowRight);
+        press(&mut rig, alt, Key::ArrowUp);
+        assert_eq!(
+            (notes(&rig), grid(&rig)),
+            (vec![(TICKS, 61, 2 * TICKS)], "1 note moved. C#5, bar 1 beat 1 step 2, on a note 2 steps long, 1 selected".into())
+        );
+        press(&mut rig, alt | ctrl, Key::ArrowRight);
+        press(&mut rig, alt | ctrl, Key::ArrowDown);
+        assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(384 + TICKS, 49, 2 * TICKS)], (384 + TICKS, 49)));
+        // Past the edge of the grid it stays where it is, and says why.
+        for _ in 0..5 {
+            press(&mut rig, alt | ctrl, Key::ArrowDown);
+        }
+        assert!(grid(&rig).starts_with("Cannot move further. C#0"), "{}", grid(&rig));
+        assert_eq!(notes(&rig), [(384 + TICKS, 1, 2 * TICKS)]);
+        // = lengthens it a step, − shortens it.
+        press(&mut rig, none, Key::Equals);
+        press(&mut rig, none, Key::Equals);
+        press(&mut rig, none, Key::Minus);
+        assert_eq!(
+            (notes(&rig), grid(&rig)),
+            (vec![(384 + TICKS, 1, 3 * TICKS)], "Note 3 steps long. C#0, bar 2 beat 1 step 2, on a note 3 steps long, 1 selected".into())
+        );
+        // Every key was a step of its own to undo, by Ctrl+Z on the grid; what the key said goes with it.
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![(384 + TICKS, 1, 4 * TICKS)], "C#0, bar 2 beat 1 step 2, on a note 4 steps long".into()));
+        // Moving the cursor away lets what was said go; Enter on the note selects it, Delete takes it away.
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(grid(&rig), "C#0, bar 2 beat 1 step 3, on a note 4 steps long");
+        press(&mut rig, none, Key::Enter);
+        assert_eq!(
+            (rig.app().piano.selected.clone(), grid(&rig)),
+            (vec![0], "1 note selected. C#0, bar 2 beat 1 step 3, on a note 4 steps long, 1 selected".into())
+        );
+        // To another channel and back, the project untouched: the selection and what was said are gone for good.
+        let channel = rig.app().session.channel;
+        rig.run("channel.select", json!({"channel": channel + 1}));
+        rig.run("channel.select", json!({"channel": channel}));
+        assert_eq!((rig.app().piano.selected.clone(), grid(&rig)), (vec![], "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
+        press(&mut rig, none, Key::Delete);
+        assert_eq!((notes(&rig), grid(&rig)), (vec![], "1 note deleted. C#0, bar 2 beat 1 step 3".into()));
+        press(&mut rig, ctrl, Key::Z);
+        assert_eq!((notes(&rig).len(), grid(&rig)), (1, "C#0, bar 2 beat 1 step 3, on a note 4 steps long".into()));
+        // Rebound, Delete and Backspace leave the note alone, even with the pointer over the roll; D deletes.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes", "shortcut": "D"}));
+        rig.send("ui.move", json!({"id": "piano.grid"}));
+        press(&mut rig, none, Key::Enter);
+        press(&mut rig, none, Key::Delete);
+        press(&mut rig, none, Key::Backspace);
+        assert_eq!((notes(&rig).len(), rig.app().piano.selected.clone()), (1, vec![0]));
+        press(&mut rig, none, Key::D);
+        assert!(notes(&rig).is_empty());
+        rig.run("options.shortcut", json!({"command": "pianoRoll.deleteNotes"}));
+        press(&mut rig, none, Key::Delete);
+        assert!(grid(&rig).starts_with("No note here."));
+        // The keys can be rebound: N writes now, and Insert is left to nothing.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.addNote", "shortcut": "N"}));
+        press(&mut rig, none, Key::Insert);
+        assert!(notes(&rig).is_empty());
+        press(&mut rig, none, Key::N);
+        assert_eq!(notes(&rig), [(384 + 2 * TICKS, 1, 2 * TICKS)]);
+        // The grid's keys are its own: away from it, N does not write, and Alt+Right still goes to the next marker.
+        rig.run("options.shortcut", json!({"command": "pianoRoll.addNote"}));
+        assert_eq!(prefs::shortcut_of("marker.next"), "Alt+Right");
+        // Tab is the keyboard's way off the grid: no grid command can have it, and it edits nothing on the way.
+        assert!(rig.h.state_mut().session.execute("options.shortcut", &json!({"command": "pianoRoll.deleteNotes", "shortcut": "Tab"})).is_err());
+        assert_eq!(prefs::shortcut_of("pianoRoll.deleteNotes"), "Delete");
+        let before = rig.app().session.project.clone();
+        press(&mut rig, none, Key::Tab);
+        assert!(at(&rig) != "piano.grid" && rig.app().session.project == before);
+        press(&mut rig, none, Key::Escape);
+        press(&mut rig, none, Key::Insert);
+        assert_eq!(notes(&rig).len(), 1);
     }
 
     #[test]
@@ -1522,7 +1762,7 @@ mod tests {
         let mut rig = rig();
         let none = Modifiers::NONE;
         // The pattern list is one stop, and Tab from it is the first track's header.
-        focus(&mut rig, Role::Button, "Pattern");
+        focus(&mut rig, Role::Button, "Pattern 1");
         assert_eq!(at(&rig), "playlist.pattern0");
         press(&mut rig, none, Key::Tab);
         assert_eq!(at(&rig), "playlist.track0.name");
@@ -1554,6 +1794,49 @@ mod tests {
         }
         press(&mut rig, none, Key::Enter);
         assert!(rig.app().prompt.is_some());
+    }
+
+    #[test]
+    fn enter_on_a_pattern_in_the_playlists_list_opens_it_and_space_selects_it() {
+        let mut rig = rig();
+        let none = Modifiers::NONE;
+        rig.run("pattern.add", json!({"name": "Bassline"}));
+        rig.run("note.add", json!({"channel": 0, "pattern": 1, "start": 0, "key": 60, "len": 4 * TICKS}));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        assert!(!rig.app().session.view.piano_roll);
+        // A row is a button told by its pattern's name, pressed while it is the one selected (a
+        // state and a press that every desktop screen reader has).
+        let pressed = |rig: &Rig| (toggled(rig, Role::Button, "Pattern 1"), toggled(rig, Role::Button, "Bassline"));
+        assert_eq!(pressed(&rig), (Some(Toggled::True), Some(Toggled::False)));
+        assert!(find(&rig, Role::Button, "Bassline").accesskit_node().is_selected().is_none(), "no state a Windows button cannot tell");
+        focus(&mut rig, Role::Button, "Pattern 1");
+        press(&mut rig, none, Key::ArrowDown);
+        assert_eq!(at(&rig), "playlist.pattern1");
+        // Space selects it, as a click does; Enter opens it, as a double-click does.
+        press(&mut rig, none, Key::Space);
+        assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
+        assert_eq!(pressed(&rig), (Some(Toggled::False), Some(Toggled::True)));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        press(&mut rig, none, Key::Enter);
+        let app = rig.app();
+        assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
+
+        // To a screen reader pressing the row selects it, and the key beside it, a button of its
+        // own, opens it.
+        rig.run("view.pianoRoll", json!({"open": false}));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        click(&mut rig, Role::Button, "Bassline");
+        assert!(rig.app().session.pattern == 1 && !rig.app().session.view.piano_roll);
+        assert_eq!(pressed(&rig), (Some(Toggled::False), Some(Toggled::True)));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        click(&mut rig, Role::Button, "Open Bassline for editing");
+        let app = rig.app();
+        assert!(app.session.pattern == 1 && app.session.view.piano_roll && app.dock.order.last() == Some(&crate::Panel::PianoRoll), "{}", app.status);
+        // From the keyboard it is the next cell along the row.
+        rig.run("view.pianoRoll", json!({"open": false}));
+        focus(&mut rig, Role::Button, "Pattern 1");
+        press(&mut rig, none, Key::ArrowRight);
+        assert_eq!(at(&rig), "playlist.pattern0.open");
     }
 
     #[test]
@@ -1625,5 +1908,66 @@ mod tests {
         assert_eq!(Nudge::By(STEP).of(0.5, 0.0), 0.51);
         assert_eq!((Nudge::By(-400.0).of(0.5, 0.0), Nudge::Max.of(0.5, 0.0), Nudge::Default.of(0.5, 0.8)), (0.0, 1.0, 0.8));
         assert_eq!((Nudge::To(f32::NAN).of(0.5, 0.0), Nudge::To(7.0).of(0.5, 0.0)), (0.5, 1.0));
+    }
+
+    #[test]
+    fn a_rack_row_a_mixer_strip_and_a_page_are_groups_with_their_controls_in_them() {
+        let mut rig = rig();
+        // The ids an agent drives the controls by are what they were.
+        for id in
+            ["rack.0.mute", "rack.0.pan", "rack.0.volume", "rack.0.insert", "rack.0.name", "rack.0.select", "rack.0.step4", "mixer.1.volume", "mixer.1.pan"]
+        {
+            assert!(rig.has(id), "{id}");
+        }
+        // The labels of a group's controls, in the order a screen reader comes to them.
+        let children = |rig: &Rig, group: &str| -> Vec<(Role, String)> {
+            let group = rig.h.get_by_role_and_label(Role::Group, group);
+            let mut found = Vec::new();
+            let mut todo: Vec<_> = group.accesskit_node().children().collect();
+            todo.reverse();
+            while let Some(node) = todo.pop() {
+                if let Some(label) = node.label() {
+                    found.push((node.role(), label));
+                }
+                todo.extend(node.children().collect::<Vec<_>>().into_iter().rev());
+            }
+            found
+        };
+        // A channel rack row: the group is the channel, its controls say what they are within it.
+        let row = children(&rig, "Kick, channel 1");
+        for want in
+            [(Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume"), (Role::Button, "Open instrument"), (Role::Button, "Selected")]
+        {
+            assert!(row.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {row:?}");
+        }
+        let steps: Vec<&str> = row.iter().filter(|(_, label)| label.starts_with("Step ")).map(|(_, label)| label.as_str()).collect();
+        assert_eq!(steps.len(), 16, "{row:?}");
+        assert_eq!((steps[0], steps[15]), ("Step 1", "Step 16"));
+        assert!(row.iter().all(|(_, label)| !label.contains("Kick,")), "no control repeats its owner: {row:?}");
+        // A mixer strip, the master's too.
+        for track in ["Master", "Insert 1"] {
+            let strip = children(&rig, track);
+            for want in [(Role::Button, "Select track"), (Role::Switch, "Audible"), (Role::Slider, "Panning"), (Role::Slider, "Volume")] {
+                assert!(strip.iter().any(|(role, label)| *role == want.0 && label == want.1), "{want:?} in {strip:?}");
+            }
+        }
+        // With a track selected, the master's routing switch is named by where the sound comes from.
+        rig.run("mixer.select", json!({"insert": 1}));
+        rig.frames(3);
+        let master = children(&rig, "Master");
+        assert!(master.iter().any(|(role, label)| *role == Role::Switch && label == "Route from Insert 1"), "{master:?}");
+        // Two rows are two groups: a step is found by its row.
+        assert_eq!(
+            rig.h.get_by_role_and_label(Role::Group, "Clap, channel 2").get_by_role_and_label(Role::Button, "Step 1").accesskit_node().toggled(),
+            Some(Toggled::False)
+        );
+
+        // The page in sight of a sampler's window is a group named as its tab.
+        let added = rig.run("channel.add", json!({"kind": "sampler"}))["channel"].as_u64().unwrap();
+        rig.frames(2);
+        rig.click(&format!("rack.{added}.name"));
+        rig.frames(4);
+        let page = children(&rig, "Sample");
+        assert!(page.iter().any(|(role, _)| *role == Role::Slider), "{page:?}");
     }
 }

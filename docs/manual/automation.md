@@ -102,6 +102,9 @@ controller. From then on that controller moves the parameter. The hint bar says 
   heard.
 - **Multilink** (also **Options ▸ Multilink to controllers**): every control you tweak waits for a
   controller; move one for each, in the same order.
+- The sustain pedal and the pitch wheel link like any knob. Linked, with Remote control on, they
+  move their parameter instead of holding or bending the notes; unlinked, they keep playing the
+  selected channel.
 
 Links are saved with the project. Controller moves are not undo steps.
 
@@ -112,7 +115,8 @@ Links are saved with the project. Controller moves are not undo steps.
 - Automation is read once per audio block.
 - A tempo curve moves the song and its export. An audio clip of a sampler stretched to tempo follows
   the curve; notes that play a stretched sampler, and a looping or reversed one, keep the stored tempo.
-- No envelope controllers. A [Peak Controller](effects.md#peak-controller) is an effect: it drives one
-  control from the level of its mixer track.
+- A [Peak Controller](effects.md#peak-controller) and an [Envelope Controller](effects.md#envelope-controller)
+  are effects: each drives one control, from the level of its mixer track or from an envelope its
+  notes start.
 - Recording automation was checked with a standing playhead only; controller links were checked
   with simulated controller messages, not hardware.

@@ -66,7 +66,7 @@ fn song_mode_plays_clips_at_their_position_with_offset() {
 fn every_generator_and_effect_renders_finite_audio() {
     for kind in PluginKind::ALL.iter().filter(|k| k.is_generator() && !k.plays_files()) {
         let mut p = Project::default();
-        let ch = p.add_channel(Channel { plugin: Plugin::new(*kind), insert: 1, ..Channel::default() });
+        let ch = p.add_channel(Channel { plugin: Plugin::new(*kind), insert: 1, ..Channel::default() }).unwrap();
         let id = p.channels[ch].id;
         p.patterns[0].notes.insert(id, vec![Note { len: 96, ..Note::default() }]);
         p.mixer[1].effects =
@@ -82,7 +82,7 @@ fn sampler_plays_audio_clips_and_resumes_mid_clip() {
     let mut p = Project::default();
     let mut plugin = Plugin::new(PluginKind::Sampler);
     plugin.sample = "ramp".into();
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     let id = p.channels[ch].id;
     p.tempo = 60.0;
     p.clips.push(Clip {
@@ -113,7 +113,7 @@ fn sampler_plays_audio_clips_and_resumes_mid_clip() {
 #[test]
 fn held_notes_sound_until_released_and_stop_rewinds() {
     let mut p = Project::default();
-    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() }).unwrap();
     let mut r = Renderer::new(Arc::new(p), bank(), 44100.0);
     r.note_on(ch, 60, 1.0);
     r.note_on(99, 60, 1.0);
@@ -176,7 +176,7 @@ fn swing_delays_the_off_beat_sixteenths() {
 fn automation_clips_drive_their_target_only_while_they_last() {
     use loopcraft_project::{AutoPoint, AutomationClip, Target};
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 1, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 1, volume: 1.0, ..Channel::default() }).unwrap();
     let id = p.channels[ch].id;
     p.patterns[0].notes.insert(id, vec![Note { len: 384 * 3, ..Note::default() }]);
     p.clips.push(Clip {
@@ -275,7 +275,7 @@ fn a_sidechained_compressor_ducks_on_the_beats_and_the_send_stays_out_of_the_mix
     // The kick is heard nowhere: it only keys the compressor on the pad's insert.
     let mut p = sent(1, &[]);
     p.tempo = 120.0;
-    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let pad = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     let id = p.channels[pad].id;
     p.patterns[0].notes.insert(id, vec![Note { len: 16 * STEP, ..Note::default() }]);
     let keyed = plugin_with(PluginKind::Compressor, &[(0, -16.0), (1, 20.0), (2, 1.0), (3, 40.0), (5, 1.0)]);
@@ -530,7 +530,7 @@ fn a_loop_region_wraps_the_playhead_and_retriggers_its_start() {
 fn stretched_clip(set: &[(usize, f32)], tempo: f32) -> (Project, Arc<SampleBank>, AudioBuffer) {
     let mut p = Project { tempo, ..Project::default() };
     let plugin = Plugin { sample: "tone".into(), ..plugin_with(PluginKind::Sampler, set) };
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     p.clips.push(Clip {
         track: 0,
         start: 0,
@@ -609,7 +609,7 @@ fn stretched_audio_is_made_once_and_remade_when_the_tempo_changes() {
 /// One bar at 120 bpm of a pure tone (FM with no modulation) playing `notes`.
 fn tone(notes: Vec<Note>) -> AudioBuffer {
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::Fm, &[(1, 0.0)]), ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::Fm, &[(1, 0.0)]), ..Channel::default() }).unwrap();
     p.patterns[0].notes = [(p.channels[ch].id, notes)].into();
     render_offline(Arc::new(p), bank(), 44100, PlayMode::Pattern(0), 0.0)
 }
@@ -643,7 +643,7 @@ fn a_note_pans_tunes_by_cents_and_is_silent_when_muted() {
 #[test]
 fn the_pitch_wheel_bends_the_notes_of_its_channel_within_its_bend_range() {
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::Fm, &[(1, 0.0)]), ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: plugin_with(PluginKind::Fm, &[(1, 0.0)]), ..Channel::default() }).unwrap();
     p.channels[ch].settings.bend_range = 12.0;
     let mut r = Renderer::new(Arc::new(p), bank(), 44100.0);
     // Half a second at a time in blocks of 256 frames (a bend glides across one), as the left side.
@@ -691,7 +691,7 @@ fn a_slide_note_glides_the_held_note_to_its_key_without_a_click() {
 fn every_generator_survives_a_slide_and_a_bent_string_rings_in_tune() {
     for kind in PluginKind::ALL.iter().filter(|k| k.is_generator() && !k.plays_files()) {
         let mut p = Project::default();
-        let ch = p.add_channel(Channel { plugin: Plugin::new(*kind), ..Channel::default() });
+        let ch = p.add_channel(Channel { plugin: Plugin::new(*kind), ..Channel::default() }).unwrap();
         // To the top of the keyboard and back to the bottom: further than a voice may bend.
         let slides = [(PPQ, 127), (PPQ * 2, 0)].map(|(start, key)| Note { start, key, len: PPQ / 2, slide: true, ..Note::default() });
         p.patterns[0].notes = [(p.channels[ch].id, [held(60)].into_iter().chain(slides).collect())].into();
@@ -912,7 +912,7 @@ fn every_effect_is_finite_at_default_and_extreme_settings_and_the_master_stays_w
             // Whatever an effect does to full-scale noise, the master never goes over.
             let mut p = Project::default();
             let sampler = Plugin { sample: "noise".into(), ..Plugin::new(PluginKind::Sampler) };
-            let ch = p.add_channel(Channel { plugin: sampler, insert: 1, volume: 1.0, ..Channel::default() });
+            let ch = p.add_channel(Channel { plugin: sampler, insert: 1, volume: 1.0, ..Channel::default() }).unwrap();
             p.clips.push(Clip {
                 track: 0,
                 start: 0,
@@ -949,6 +949,24 @@ fn automated_bar(mut p: Project, target: Target, from: f32, to: f32) -> Arc<Proj
 }
 
 #[test]
+fn dense_automation_of_other_targets_leaves_song_time_alone_and_costs_it_nothing() {
+    let ramp = automated_bar(kick_pattern(), Target::Tempo, tempo_value(60.0), tempo_value(120.0));
+    let mut p = (*ramp).clone();
+    // Forty volume curves of a point a tick each, the most a clip holds, past the tempo clip.
+    let points = 16_384u32;
+    for i in 0..40 {
+        let curve = (0..points).map(|t| AutoPoint::at(t, (t % 7) as f32 / 7.0)).collect();
+        p.automation.push(AutomationClip { target: Target::ChannelVolume { channel: 0 }, points: curve, ..AutomationClip::default() });
+        let source = ClipSource::Automation { index: p.automation.len() - 1 };
+        p.clips.push(Clip { track: 2 + i, start: 0, len: points, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let started = std::time::Instant::now();
+    let (dense, plain) = (song_secs(&p, f64::from(points)), song_secs(&ramp, f64::from(points)));
+    assert!((dense - plain).abs() < 1e-9, "{dense} {plain}");
+    assert!(started.elapsed().as_secs_f64() < 1.0, "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_tempo_ramp_makes_its_bar_last_as_long_as_the_curve_says() {
     let p = automated_bar(kick_pattern(), Target::Tempo, tempo_value(60.0), tempo_value(120.0));
     // Beats along a ramp from 60 BPM take 4 · ln(tempo reached / 60) seconds: 2.77 for the bar,
@@ -977,7 +995,7 @@ fn a_tempo_change_keeps_an_audio_clip_its_length_in_ticks() {
     // A looping tone under a two-beat audio clip, at a tempo that doubles half way through it.
     let mut p = Project { tempo: 60.0, ..Project::default() };
     let plugin = Plugin { sample: "tone".into(), ..plugin_with(PluginKind::Sampler, &[(sampler::LOOP, 1.0)]) };
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, tempo_value(120.0))], ..AutomationClip::default() });
     for (track, (start, len, source)) in
         [(0, 2, ClipSource::Audio { channel: p.channels[ch].id }), (0, 4, ClipSource::Pattern { index: 0 }), (1, 3, ClipSource::Automation { index: 0 })]
@@ -996,7 +1014,7 @@ fn a_tempo_change_keeps_an_audio_clip_its_length_in_ticks() {
 #[test]
 fn an_automated_instrument_parameter_is_heard_from_note_to_note() {
     let mut p = Project { tempo: 120.0, ..Project::default() };
-    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), volume: 1.0, ..Channel::default() }).unwrap();
     let id = p.channels[ch].id;
     p.patterns[0].notes.insert(id, (0..4).map(|beat| Note { start: beat * PPQ, len: PPQ / 2, ..Note::default() }).collect());
     // The filter opens across the bar: from 80 Hz at the first note to 5 kHz at the last.
@@ -1281,7 +1299,7 @@ fn the_new_generators_are_finite_and_within_full_scale_at_every_extreme() {
         // In a project too, as two octaves at once through the mixer, with nothing loaded and with the kit.
         for (sample, bank) in [("", SampleBank::new()), ("kit", kit())] {
             let mut p = Project::default();
-            let ch = p.add_channel(Channel { plugin: Plugin { sample: sample.into(), ..Plugin::new(kind) }, volume: 1.0, ..Channel::default() });
+            let ch = p.add_channel(Channel { plugin: Plugin { sample: sample.into(), ..Plugin::new(kind) }, volume: 1.0, ..Channel::default() }).unwrap();
             p.patterns[0].notes = [(p.channels[ch].id, (0..24).map(|i| Note { key: 48 + i, vel: 1.0, len: PPQ, ..Note::default() }).collect())].into();
             let out = render_offline(Arc::new(p), Arc::new(bank), 44100, PlayMode::Pattern(0), 1.0);
             assert!(out.channels.iter().flatten().all(|s| s.is_finite()) && out.peak() <= 1.0, "{kind:?} with '{sample}'");

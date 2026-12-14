@@ -21,6 +21,9 @@ pub const MAX_TICK: Tick = u32::MAX / 2;
 pub const MAX_ARRANGEMENTS: usize = 64;
 /// Playlist tracks an arrangement holds at most.
 pub const MAX_TRACKS: usize = 500;
+/// Channels the channel rack holds at most: the furthest row a number in a plugin's parameter
+/// (an Envelope Controller's channel) names exactly, and further than any rack goes.
+pub const MAX_CHANNELS: usize = 1 << 24;
 /// Mixer tracks a project holds at most, the master included.
 pub const MAX_INSERTS: usize = 126;
 /// Effect slots per mixer track.
@@ -229,6 +232,8 @@ impl Report {
                 self.float(&mut note.vel, (0.0, 1.0), 0.78, "a note velocity out of its range was brought into it");
                 self.float(&mut note.pan, (-1.0, 1.0), 0.0, "a pan out of its range was brought into it");
                 self.float(&mut note.fine, (-100.0, 100.0), 0.0, "a note's fine pitch out of its range was brought into it");
+                self.float(&mut note.cutoff, (-1.0, 1.0), 0.0, "a note's filter cutoff out of its range was brought into it");
+                self.float(&mut note.resonance, (-1.0, 1.0), 0.0, "a note's filter resonance out of its range was brought into it");
             }
         }
     }
@@ -279,6 +284,7 @@ impl Project {
             r.say("the time signature was none the project can keep and was brought to the nearest", 1);
         }
         r.mixer(&mut self.mixer);
+        r.cap(&mut self.channels, MAX_CHANNELS, "a channel past the most the rack holds was dropped");
         r.channels(&mut self.channels, self.mixer.len());
         let given = self.give_uids();
         r.say("a hosted plugin without a copy of its own got one", given);
@@ -316,13 +322,12 @@ impl Project {
         let mut kept = links.iter();
         r.keep(&mut self.controllers, "a controller link to nothing the project has was dropped", |_| kept.next() == Some(&true));
         r.cap(&mut self.controllers, MAX_LINKS, "a controller link past the most a project holds was dropped");
-        // A link is a Peak Controller's, and to something the project has.
-        let linked =
-            |slot: &crate::EffectSlot| slot.plugin.kind == PluginKind::PeakController && slot.link.as_ref().is_some_and(|target| self.can_link(target));
+        // A link is a controller's, and to something the project has.
+        let linked = |slot: &crate::EffectSlot| slot.plugin.kind.controller().is_some() && slot.link.as_ref().is_some_and(|target| self.can_link(target));
         let dead: Vec<bool> = self.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.is_some() && !linked(slot)).collect();
         for (slot, _) in self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).zip(&dead).filter(|(_, dead)| **dead) {
             slot.link = None;
-            r.say("a peak controller's link to nothing the project has was cleared", 1);
+            r.say("a controller's link to nothing the project has was cleared", 1);
         }
 
         r.arrangements(self);
@@ -409,7 +414,7 @@ mod tests {
             (f32::NAN, f32::INFINITY, f32::NAN, f32::NEG_INFINITY, f32::NAN);
         p.master_pitch = f32::NAN;
         p.channels[2].plugin.params[0] = f32::NAN;
-        p.patterns[0].notes.insert(1, vec![Note { vel: f32::NAN, pan: f32::INFINITY, fine: f32::NAN, ..Note::default() }]);
+        p.patterns[0].notes.insert(1, vec![Note { vel: f32::NAN, pan: f32::INFINITY, fine: f32::NAN, cutoff: 3.0, resonance: f32::NAN, ..Note::default() }]);
         p.mixer[1].effects.push(EffectSlot { mix: f32::NAN, ..EffectSlot::default() });
         p.automation.push(AutomationClip { target: Target::EffectMix { insert: 1, slot: 0 }, ..AutomationClip::default() });
         p.automation.push(AutomationClip { target: Target::EffectMix { insert: 1, slot: 5 }, ..AutomationClip::default() });
@@ -432,6 +437,8 @@ mod tests {
             (130.0, 0.0, Channel::default().volume, 0.0, 1.0)
         );
         assert_eq!(p.master_pitch, 0.0);
+        let note = &p.patterns[0].notes[&1][0];
+        assert_eq!((note.cutoff, note.resonance), (1.0, 0.0));
         // The clips of the automation clips that stayed follow them to their new places.
         assert_eq!(p.clips.iter().map(|c| c.source.clone()).collect::<Vec<_>>(), [ClipSource::Automation { index: 0 }, ClipSource::Automation { index: 1 }]);
         assert_eq!(p.automation[1].target, Target::Tempo);
@@ -505,7 +512,7 @@ mod tests {
         p.mixer[1].effects =
             vec![slot(PluginKind::PeakController, volume(2)), slot(PluginKind::PeakController, volume(999)), slot(PluginKind::PeakController, Target::Tempo)];
         p.mixer[2].effects = vec![slot(PluginKind::Reverb, volume(2))];
-        assert_eq!(p.sanitise(), ["a peak controller's link to nothing the project has was cleared (3 times)"]);
+        assert_eq!(p.sanitise(), ["a controller's link to nothing the project has was cleared (3 times)"]);
         let links: Vec<_> = p.mixer.iter().flat_map(|insert| &insert.effects).map(|slot| slot.link.clone()).collect();
         assert_eq!(links, [Some(volume(2)), None, None, None]);
         // The link is part of the file, and a slot without one writes nothing of it.

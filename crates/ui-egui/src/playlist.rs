@@ -11,8 +11,8 @@
 //! inside it to slide what it plays under it. Two that are crossed over show an X where they overlap.
 
 use egui::{Align2, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
-use loopcraft_engine::Held;
-use loopcraft_project::{CLIP_GAIN_DB, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
+use loopcraft_engine::{Held, prefs};
+use loopcraft_project::{CLIP_GAIN_DB, Channel, ClipSource, FadeCurve, Project, Section, TRACK_H, TRACK_HEIGHTS, Track};
 use serde_json::{Value, json};
 
 use crate::theme::{self as t, font, line};
@@ -300,6 +300,32 @@ fn picked(p: &egui::Painter, picker: Rect, row: Rect, selected: bool, hovered: b
 /// What [`track_menu`] answers for Rename…: a command no command has.
 const RENAME: &str = "";
 
+/// Opens a pattern for editing and brings its editor forward: what a double-click on a pattern clip
+/// or a picker row (or Enter on one) does. One with notes the channel rack cannot edit as steps
+/// (melodic notes, or steps past the last button a row has) opens in the piano roll, on the first
+/// channel that has such notes; one the rack can edit opens there, unless the user always wants the
+/// piano roll (then on the first channel with notes). Without notes on any channel the selected one
+/// stays. A rack whose group filter hides every channel with notes in the pattern shows them all.
+fn open_pattern(app: &mut LoopcraftApp, project: &Project, index: usize) {
+    app.playlist.source = None;
+    app.exec("pattern.select", json!({"pattern": index}));
+    let notes = project.patterns.get(index).map(|pat| &pat.notes);
+    let of = |ch: &Channel| notes.and_then(|n| n.get(&ch.id)).filter(|n| !n.is_empty());
+    let melodic = project.channels.iter().position(|ch| of(ch).is_some_and(|n| !rack::fits(project, index, n)));
+    let played: Vec<usize> = project.channels.iter().enumerate().filter(|(_, ch)| of(ch).is_some()).map(|(i, _)| i).collect();
+    if let Some(channel) = melodic.or_else(|| played.first().copied()) {
+        app.exec("channel.select", json!({"channel": channel}));
+    }
+    if melodic.is_some() || prefs::always_piano_roll() {
+        app.show_window(crate::Panel::PianoRoll);
+        return;
+    }
+    if !played.is_empty() && !rack::shown(&app.session).iter().any(|i| played.contains(i)) {
+        app.exec("channel.filter", json!({}));
+    }
+    app.show_window(crate::Panel::Rack);
+}
+
 /// The menu of track `i` (`playlist.track<i>.menu.<item>`), from a right-click on its name or a
 /// click on its menu key: the command chosen and its parameters ([`RENAME`] to rename it).
 fn track_menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, i: usize, track: &Track) -> Option<(&'static str, Value)> {
@@ -496,12 +522,42 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         if row.bottom() > picker.bottom() {
             break;
         }
-        let resp = widgets::hit(app, ui, &format!("playlist.pattern{i}"), row, Sense::click(), "Pattern: click to select it, then click the grid to place it");
+        // From the keyboard Space selects the focused row, as a click does, and Enter opens it, as a
+        // double-click does. (Which key pressed it is read before the press spends the key.)
+        let enter = ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter));
+        let resp = widgets::hit(
+            app,
+            ui,
+            &format!("playlist.pattern{i}"),
+            row,
+            Sense::click(),
+            "Pattern: click (or Space) to select it, then click the grid to place it; double-click (or Enter) to open it in the piano roll, \
+             or the channel rack when it is only steps",
+        );
         app.focus.cell(ui, resp.id, item(i));
         let selected = app.session.pattern == i && app.playlist.source.is_none();
-        picked(&p, picker, row, selected, resp.hovered(), t::rgb_of(pat.color));
-        widgets::label(&p, row.shrink2(vec2(15.0, 0.0)), &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
-        if resp.clicked() {
+        // To a screen reader the row is the pattern by name, a button that is pressed while the
+        // pattern is the one selected for placing (pressing it selects it).
+        widgets::access(app, ui, resp.id, |node| {
+            node.set_label(pat.name.as_str());
+            node.set_toggled(selected.into());
+        });
+        picked(&p, picker, row, selected, resp.contains_pointer(), t::rgb_of(pat.color));
+        // The key at its right end opens it, as a double-click does: a control of its own, so that
+        // assistive technology, which presses a row, can open one as well as select it.
+        let key = Rect::from_center_size(pos2(row.right() - PICK_ROW / 2.0, row.center().y), vec2(20.0, 20.0));
+        let name = Rect::from_min_max(row.min + vec2(15.0, 0.0), pos2(key.left() - 2.0, row.bottom()));
+        widgets::label(&p, name, &pat.name, 13.5, if selected { t::TEXT() } else { t::TEXT_DIM() });
+        let lit = selected || resp.contains_pointer();
+        let hint = "Open for editing: in the piano roll, or the channel rack when it is only steps";
+        let open =
+            widgets::bare_button(app, ui, &format!("playlist.pattern{i}.open"), key, Icon::Draw, false, if lit { t::TEXT() } else { t::TEXT_DIM() }, hint);
+        app.focus.cell(ui, open.id, focus::Cell::at(listed, 1, i).stop(listed));
+        widgets::access(app, ui, open.id, |node| node.set_label(format!("Open {} for editing", pat.name)));
+        let keyed = resp.clicked() && !resp.clicked_by(PointerButton::Primary);
+        if resp.double_clicked() || keyed && enter || open.clicked() {
+            open_pattern(app, &project, i);
+        } else if resp.clicked() {
             app.playlist.source = None;
             app.exec("pattern.select", json!({"pattern": i}));
         }
@@ -632,7 +688,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     }
 
-    // Track headers and row separators.
+    // Track headers and row separators. The track whose header a drag out of the browser is over.
+    let mut dropped_on_head = None;
     let h = p.with_clip_rect(heads);
     for (i, track) in project.tracks.iter().enumerate() {
         let (y, tall) = (y_of(i), h_of(i));
@@ -662,10 +719,24 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let slot = |col: usize| focus::Cell::at(headed, col, i).stop(headed);
         let after_lock = usize::from(track.locked);
         let id = format!("playlist.track{i}");
+        // The track's whole row of the header column (the gaps around the block and the strip up
+        // to the grid too) takes a drag out of the browser. It only senses the pointer, so the name
+        // and the keys over it, laid out after it, keep their clicks.
+        let whole_head = Rect::from_min_size(pos2(heads.left(), y), vec2(heads.width(), tall)).intersect(heads);
+        if whole_head.is_positive() {
+            let hint = "Track header: drop a sound, a pattern or an automation clip from the browser here to place it on this track at the playhead";
+            let resp = widgets::hit(app, ui, &format!("{id}.head"), whole_head, Sense::hover(), hint);
+            if app.drag.is_some() && resp.contains_pointer() {
+                dropped_on_head = Some(i);
+            }
+        }
         let mut chosen: Option<(&str, Value)> = None;
         if name_rect.is_positive() {
             let resp =
                 widgets::hit(app, ui, &format!("{id}.name"), name_rect, Sense::click(), "Track: double-click (or Enter) to rename, right-click for its menu");
+            if app.drag.is_some() && resp.contains_pointer() {
+                dropped_on_head = Some(i);
+            }
             app.focus.cell(ui, resp.id, slot(0));
             // (A press from the keyboard is no click of the mouse: Enter renames, as a double-click does.)
             if resp.double_clicked() || resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
@@ -914,25 +985,6 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         }));
     }
 
-    // Something dragged out of the browser: the track and the grid line it would land on. Over a
-    // track's header it lands on that track at the playhead.
-    let lands = grid.union(heads);
-    if app.drag.is_some()
-        && let Some(pos) = ui.ctx().pointer_latest_pos().filter(|pos| lands.contains(*pos) && ui.rect_contains_pointer(lands))
-    {
-        // (The playhead is the song's: in pattern mode it stands at the start.)
-        let at = match grid.contains(pos) {
-            true => tick_of(pos.x),
-            false if app.session.song_mode => app.transport.tick as f32,
-            false => 0.0,
-        };
-        let (track, start) = (track_of(pos.y), on_grid(at));
-        if app.offer_drop(|payload| payload.on_playlist(track, start)) {
-            let landing = Rect::from_min_size(pos2(x_of(start as f32), y_of(track)), vec2((bar as f32 * ppt).max(24.0), h_of(track)));
-            p.with_clip_rect(grid).rect_stroke(landing.shrink(1.0), 2.0, Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
-        }
-    }
-
     // Playhead (the playlist follows song mode only).
     if app.session.song_mode {
         let x = x_of(app.transport.tick as f32);
@@ -1046,6 +1098,25 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     widgets::access(app, ui, resp.id, |node| {
         node.set_label(format!("Playlist, {} clips on {} tracks, {} selected", project.clips.len(), project.tracks.len(), app.playlist.selected.len()));
     });
+    // Something dragged out of the browser, over the grid (`playlist.grid`) or a track's header
+    // (`playlist.track<n>.head`, or its name over it): the track and the grid line it would land
+    // on. On a header it lands on that track at the playhead (the song's: in pattern mode it stands at the start).
+    if app.drag.is_some()
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        let over_grid = resp.contains_pointer() && grid.contains(pos);
+        let place = match (over_grid, dropped_on_head) {
+            (true, _) => Some((track_of(pos.y), on_grid(tick_of(pos.x)))),
+            (false, Some(track)) => Some((track, on_grid(if app.session.song_mode { app.transport.tick as f32 } else { 0.0 }))),
+            (false, None) => None,
+        };
+        if let Some((track, start)) = place
+            && app.offer_drop(|payload| payload.on_playlist(track, start))
+        {
+            let landing = Rect::from_min_size(pos2(x_of(start as f32), y_of(track)), vec2((bar as f32 * ppt).max(24.0), h_of(track)));
+            p.with_clip_rect(grid).rect_stroke(landing.shrink(1.0), 2.0, Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
+        }
+    }
     // The keyboard's cursor, while the grid has the keyboard: kept in sight, ringed in the focus
     // colour, and told to a screen reader as where it stands ("track 2, bar 2 beat 3").
     let keys = app.focus.canvas(ui, &resp);
@@ -1254,18 +1325,8 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                     app.playlist.selected = with_group(vec![i]);
                 }
                 match c.source {
-                    // A double-click opens the pattern in the piano roll, on the first channel
-                    // with notes in it (else the selected one), and brings the roll forward.
-                    ClipSource::Pattern { index } if twice => {
-                        app.playlist.source = None;
-                        app.exec("pattern.select", json!({"pattern": index}));
-                        let notes = project.patterns.get(index).map(|pat| &pat.notes);
-                        let played = project.channels.iter().position(|ch| notes.and_then(|n| n.get(&ch.id)).is_some_and(|n| !n.is_empty()));
-                        if let Some(channel) = played {
-                            app.exec("channel.select", json!({"channel": channel}));
-                        }
-                        app.show_window(crate::Panel::PianoRoll);
-                    }
+                    // A double-click opens the pattern in its editor.
+                    ClipSource::Pattern { index } if twice => open_pattern(app, &project, index),
                     ClipSource::Pattern { index } => {
                         app.playlist.source = None;
                         app.exec("pattern.select", json!({"pattern": index}));
@@ -1602,7 +1663,7 @@ mod tests {
         // A control request, then the frames its pointer events take to play back.
         let mut send = |method: &str, params: Value| {
             let (reply, replies) = std::sync::mpsc::channel();
-            tx.send(ControlRequest { method: method.into(), params, reply }).unwrap();
+            tx.send(ControlRequest::new(method, params, reply)).unwrap();
             for _ in 0..24 {
                 for event in h.state_mut().take_synthetic_input() {
                     h.event(event);
@@ -1679,7 +1740,7 @@ mod tests {
         // A control request and the frames its pointer events take; then the clips, and where a control is.
         let mut send = |method: &str, params: Value, id: &str| {
             let (reply, replies) = std::sync::mpsc::channel();
-            tx.send(ControlRequest { method: method.into(), params, reply }).unwrap();
+            tx.send(ControlRequest::new(method, params, reply)).unwrap();
             for _ in 0..24 {
                 // (A frame's events together: the two clicks of a double-click stay close.)
                 let events = h.state_mut().take_synthetic_input();

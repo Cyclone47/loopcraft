@@ -90,7 +90,9 @@ the size of the app window. Drag the divider between them to resize the column.
 - Tiled, the keys at the right of a window's title bar **float** it, **minimise** it to its title
   bar and **close** it; double-click a title bar to **maximise** the window in the workspace, and
   again to put it back. A floating window can be moved anywhere; the same key docks it again.
-- Double-click a pattern clip in the playlist to open that pattern in the piano roll.
+- Double-click a pattern clip in the playlist, or a pattern in the list beside it, to open that
+  pattern in the piano roll, or in the channel rack when the rack can show it as steps (see
+  [Playlist](playlist.md#layout)).
 - **View ▸ Layout ▸ Tiled** switches to the windows layout and back; the choice is remembered.
   As windows, a window is **maximised** in the workspace (it fills it) or **floats** over it: the
   playlist is maximised and the channel rack floats over it; the mixer and the piano roll open
@@ -184,7 +186,7 @@ The Options menu opens the settings window on one of five tabs.
 |---|---|
 | Audio | Output device, input device, buffer size, sample rate, **Test tone**, **Rescan devices** |
 | MIDI | Input ports to listen to, the output port, **Rescan devices** |
-| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome, reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** |
+| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome, reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
 | Keyboard | Every command with its shortcut |
 | Theme | Charcoal, Dark, Light |
 
@@ -197,17 +199,26 @@ plugins you do not use and stars the ones you want listed first.
 
 ## Keyboard shortcuts
 
-**Options ▸ Keyboard shortcuts** lists every command with its menu path and key.
+**Options ▸ Keyboard shortcuts** lists every command with its menu path and key, and after them
+each of [your scripts](scripts.md#your-scripts), under **Tools > Scripts**.
 
 ![The Keyboard tab of the settings window: a search field and a list of commands with their shortcuts](images/settings-keyboard.png)
 
-1. Type in **Search commands** to narrow the list.
-2. Click the key box of a command.
+1. Type in **Search commands and scripts** to narrow the list.
+2. Click the key box of a command or a script.
 3. Press the new keys. <kbd>Esc</kbd> cancels, <kbd>Delete</kbd> clears the shortcut.
 
-If another command had those keys, it loses them and the hint bar says which one. The small button
-beside a changed shortcut gives the command its own key back; **Reset all** does that for every
-command. The defaults are in [Shortcuts](shortcuts.md).
+If another command or script had those keys, it loses them and the hint bar says which one. The
+small button beside a changed shortcut gives the command its own key back, or leaves the script
+without one; **Reset all** does that for every command and script. The defaults are in
+[Shortcuts](shortcuts.md).
+
+A script's key runs it just as **Tools ▸ Scripts** does, as one undo step, and the menu shows the
+key beside the script. A script cannot have the system's copy, cut and paste keys
+(<kbd>Ctrl</kbd> with <kbd>C</kbd>, <kbd>X</kbd> or <kbd>V</kbd>, and <kbd>Shift</kbd>+<kbd>Insert</kbd>
+and the like). A key box does not take those keys for anything: the hint bar says so, and the box
+waits for other keys. A key stays with the script's name: rename or delete the script and the key
+is dropped (at the latest when LoopCraft next starts).
 
 ## Keyboard and screen readers
 
@@ -283,16 +294,24 @@ any focused control:
 |---|---|---|
 | <kbd>←</kbd> <kbd>→</kbd> | A snap step earlier or later; with <kbd>Ctrl</kbd> a bar | The same |
 | <kbd>↑</kbd> <kbd>↓</kbd> | A key up or down; with <kbd>Ctrl</kbd> an octave | A track up or down |
-| <kbd>Enter</kbd> or <kbd>Insert</kbd> | Adds a note at the cursor, as long as the last one drawn; on a note, selects it | Places the selected pattern (or automation clip); on a clip, selects it |
+| <kbd>Insert</kbd> | Writes a note at the cursor, as long as the last one drawn, and selects it until the cursor moves | Places the selected pattern (or automation clip); on a clip, selects it |
+| <kbd>Enter</kbd> | Selects the note under the cursor (where notes overlap, the one that started last); where there is none, writes one | As <kbd>Insert</kbd> |
 | <kbd>Delete</kbd> or <kbd>Backspace</kbd> | Removes the selection, else the note under the cursor | Removes the selection, else the clip under the cursor |
 | <kbd>Shift</kbd>+arrows | Selects the notes between where the cursor stood and where it goes | Selects the clips likewise |
-| <kbd>Alt</kbd>+arrows | Moves the selection (else the note under the cursor) and the cursor with it | Moves the clips likewise |
-| <kbd>+</kbd> <kbd>−</kbd> | Makes those notes a snap step longer or shorter; with none, the next note drawn | Makes those clips a snap step longer or shorter |
+| <kbd>Alt</kbd>+arrows | Moves the selection (else the note under the cursor) a snap step or a semitone, and the cursor with it; with <kbd>Ctrl</kbd> as well, a bar or an octave | Moves the clips likewise |
+| <kbd>=</kbd> or <kbd>+</kbd>, <kbd>−</kbd> | Makes those notes a snap step longer or shorter; with none, the next note drawn | Makes those clips a snap step longer or shorter |
 | <kbd>Space</kbd> | Plays and stops, as everywhere | The same |
 
 With snap off the step is a sixteenth in the piano roll and a beat in the playlist. The view
 scrolls to keep the cursor in sight. These keys are the grid's only while it has the keyboard; the
 piano roll's and playlist's other keys (on their pages) go by where the pointer is.
+
+The piano roll's editing keys (all but the arrows and <kbd>Shift</kbd>+arrows) are commands: each
+is an undo step, and each can be rebound in **Options ▸ Keyboard shortcuts**, where they are listed
+by their ids (`pianoRoll.addNote`, `pianoRoll.moveLeft` and the rest; see
+[the piano roll](piano-roll.md#from-the-keyboard)). A key given to one of them is the grid's alone
+and takes nothing from the commands elsewhere: <kbd>Alt</kbd>+<kbd>←</kbd> still jumps to the
+previous marker away from the grid.
 
 ### Which keys go where
 
@@ -304,24 +323,33 @@ keeps playing. While you type in a text field, only shortcuts with <kbd>Ctrl</kb
 stops again.
 
 Two things take more while they have the keyboard. An open menu takes the letters, to jump to its
-entries. The grid of the piano roll or the playlist takes the keys of its cursor (the table above)
-with whatever is held with them, so <kbd>Alt</kbd>+<kbd>←</kbd> moves notes there instead of
-jumping to a marker; it leaves <kbd>Space</kbd> to the transport.
+entries. The grid of the piano roll or the playlist takes the keys of its cursor (the table above;
+the playlist's with whatever is held with them, the piano roll's arrows likewise and its editing
+keys as they are bound), so <kbd>Alt</kbd>+<kbd>←</kbd> moves notes there instead of jumping to a
+marker; it leaves <kbd>Space</kbd> to the transport.
 
 ### Screen readers
 
 On Windows, macOS and Linux a screen reader hears each control's role, name, state and value:
-"Kick, channel 1, step 5, button, pressed", "Insert 1, volume, slider, -6.0 dB". Buttons, switches,
+"Step 5, button, pressed", "Volume, slider, -6.0 dB". Buttons, switches,
 sliders, tabs, menu entries, drop-downs, the browser's tree and text fields are all told, and the
 reader's own "press", "increase" and "decrease" work on them. The hint bar's text is each
 control's description.
 
-A step of the rack is told with its place in the row ("step 5 of 16") and whether it is on.
+In the accessibility tree a row of the channel rack is a group named by its channel ("Kick,
+channel 1"), a strip of the mixer one named by its track ("Insert 1"), and the page a window shows
+(a sampler's Sample, Amp or Filter) one named as its tab. The controls are inside their group and
+named by what they are there ("Audible", "Panning", "Volume", "Open instrument", "Select track",
+"Step 5"). A step of the
+rack is told with its place in the row ("step 5 of 16") and whether it is on.
 
 The piano roll and the playlist are drawings. Each says what it holds ("Piano roll, 12 notes of
 Lead in Pattern 3, 2 selected"), and every note or clip in sight is listed with its pitch or name,
 its place and its length, and whether it is selected. While the grid has the keyboard, its value
-is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
+is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1". In the piano roll it also
+tells the note under the cursor and how many are selected, and, after an editing key, what that
+key did: "Note added. C5, bar 2 beat 3, on a note 2 steps long", "2 notes moved. …", "Cannot
+move further. …". Moving the cursor on lets that go.
 
 ### Seeing
 
@@ -329,15 +357,29 @@ is where the cursor stands: "C5, bar 2 beat 3", "track 2, bar 5 beat 1".
   outline around each control.
 - **Reduce motion** stops fades, easing and smooth scrolling; meters show the level as it is
   instead of falling back slowly.
-- **Interface scale** enlarges everything, up to 200%. When the window gets too narrow for the
+- **Interface scale** enlarges everything: up to 200% from its list, and up to 250% when it follows
+  a larger system text size (the most it goes to either way). When the window gets too narrow for the
   toolbar, the groups at its right end are left out whole; **View ▸ Toolbars** chooses which
   groups to keep. A tool window or dialog too large for the workspace scrolls.
+- Out of the box all three follow the operating system's own settings, as LoopCraft starts and
+  whenever they change: high contrast follows the system's contrast theme (Windows), Increase
+  contrast (macOS) or the desktop's contrast preference (Linux); reduce motion follows Animation
+  effects (Windows), Reduce motion (macOS) or the desktop's animations (Linux); interface scale
+  follows the system's text size (Windows, GNOME, Cinnamon; macOS has none for every app, so it stays at
+  100% there). On X11, GNOME and Cinnamon already enlarge every window by the text size, so
+  LoopCraft counts it once: an interface scale you set is the size you see. In the browser, high contrast and reduce motion follow the browser's contrast and
+  reduced-motion preferences. Setting one in the settings window makes it yours: it no longer
+  follows the system. Its **Follow system** light, labelled *on* or *off* (or **Follow system** at the end of the
+  interface scale list) hands it back. Settings saved by an earlier LoopCraft do not say whether
+  100%, high contrast off or reduce motion off were chosen or simply left alone, so those follow
+  the system after the update; any other value you had set is kept.
 
 ## Known limits
 
-- With the keyboard alone you cannot yet draw, move or resize a note or a clip on the grid: the
-  piano roll's own keys move a selection made with the mouse, and the step sequencer, **Tools** and
-  the commands do the rest. A screen reader can read the notes and clips but not act on one.
+- From the keyboard a note or a clip is written, moved, lengthened and shortened from its end, and
+  deleted, with the grid's cursor; its start edge, fades and the velocity lane are the pointer's.
+  The playlist's grid keys cannot be rebound yet (the piano roll's can), and only the piano roll
+  says what a key did. A screen reader can read the notes and clips but not act on one.
 - <kbd>Tab</kbd> reaches what is on screen: scroll a long rack or mixer to get to the rest.
 - The Menu key does not open a control's menu: use <kbd>Shift</kbd>+<kbd>F10</kbd>.
 - Drum pads are played with the mouse or the typing keyboard, not with <kbd>Enter</kbd>.

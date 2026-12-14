@@ -1,8 +1,8 @@
 # Browser
 
 What you can do here: see what the project holds, find instruments and effects, browse your own
-folders of sounds, hear a file before you use it, and drag things into the rack, the playlist and
-the mixer.
+folders of sounds, hear a file before you use it, and drag things into the rack, the playlist, the
+piano roll and the mixer.
 
 Show or hide it with <kbd>Alt</kbd>+<kbd>F8</kbd>.
 
@@ -11,14 +11,16 @@ Show or hide it with <kbd>Alt</kbd>+<kbd>F8</kbd>.
 | Tab | What it lists |
 |---|---|
 | ALL | Everything below, in one tree |
-| PROJECT | The project's patterns, its undo history and its channels |
+| PROJECT | The project's patterns, its automation clips, its undo history and its channels |
 | PLUGINS | The built-in instruments (Generators) and effects, and their presets: the factory ones, then [your own](instruments.md#your-own-presets) |
 | FILES | Your favourite files and the folders you added |
-| FAVOURITES | Everything you starred: files, instruments, effects and presets |
+| FAVOURITES | Everything you starred: files, instruments, effects, presets and automation clips |
 
 Click a folder to open or close it.
 
 - A **pattern**: click to select it.
+- An **automation clip**: click to open it in the automation editor. The **Automation clips**
+  folder shows once the project has one.
 - A **history** entry: click to go back (or forward) to that step.
 - A **channel**: click to select it.
 
@@ -36,12 +38,13 @@ folders and removes them. The browser shows audio files, SoundFonts and MIDI fil
   convert or normalise every one into another folder ([audio editor](audio-editor.md#processing-a-folder)).
 
 Favourites are listed in their own folder at the top of the tab, and in the FAVOURITES tab with
-the instruments, effects and presets you starred (from a row's right-click menu, or the star at
-its right end under the pointer).
+the instruments, effects, presets and automation clips you starred (from a row's right-click menu, or the star at
+its right end under the pointer). An automation clip's star is saved with the project and stays
+on that clip: it does not pass to another clip, or to another project's.
 
 ## Tags, Back and Collapse all
 
-Right-click a file, a pattern, a channel, an instrument, an effect or a preset ▸ **Tags** to tick
+Right-click a file, a pattern, an automation clip, a channel, an instrument, an effect or a preset ▸ **Tags** to tick
 your tags on it, or **New tag…** to make one. The **TAGS** key at the left of the footer lists
 them: tick one or more and the tree shows only what carries any of them, with the tagged files
 wherever they are. **Clear** shows everything again.
@@ -66,17 +69,17 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 | A sound | Another row, or **+** under the rows | A new Sampler channel |
 | A sound | The playlist grid | A new Sampler channel and an audio clip where you let go |
 | A pattern (PROJECT tab) | The playlist grid | A clip of that pattern |
-| A sound or a pattern | A playlist track's name | The same, on that track at the playhead (in pattern mode, at the start of the song) |
+| An automation clip (PROJECT tab) | The playlist grid | A clip of that automation clip, as long as its curve (at least a bar) |
+| A sound, a pattern or an automation clip | A playlist track's header (its name or anywhere else on it) | The same, on that track at the playhead (in pattern mode, at the start of the song) |
 | An instrument | The rack | A new channel |
 | An effect | A mixer strip | The effect in that track's next free slot |
 | A MIDI file | The rack or the playlist grid | A channel for each of its tracks, with their patterns and clips (the project keeps its tempo) |
-| A MIDI file | The piano roll's grid | Its notes for the channel shown, in the pattern shown; a file of several tracks asks which |
+| A MIDI file | The piano roll's grid | Its notes for the channel shown, in the pattern shown, from the snap line at or before the pointer; a file of more than one import part asks which |
+| A pattern (PROJECT tab) | The piano roll's grid | Its notes for the channel shown, pasted into the pattern shown with its start on the snap line at or before the pointer (a pattern with none for that channel cannot be dropped) |
 
 ## Known limits
 
-- Only a MIDI file can be dropped onto the piano roll.
-- Automation clips are not listed in the browser.
-- Favourites, tags, folders and the plugin list are kept per user, not per project.
-- A tag is kept by a pattern's or channel's place in the list: it stays with the place, not with
+- Favourites (but an automation clip's star), tags, folders and the plugin list are kept per user, not per project.
+- A tag is kept by a pattern's, automation clip's or channel's place in the list: it stays with the place, not with
   what is there in another project.
 - Loading a SoundFont from the browser was not tried for this manual.

@@ -55,6 +55,21 @@ fn import(app: &mut LoopcraftApp, dialog: &Dialog) -> bool {
     app.status.is_empty()
 }
 
+/// What the hint bar says after an import (`file.importMidi`'s answer `out`) when something of
+/// the file was left out or warned about: each count of what was dropped, then the warnings.
+/// None for an import that brought in everything.
+pub(crate) fn report(out: &serde_json::Value) -> Option<String> {
+    let dropped: Vec<String> =
+        out["dropped"].as_object().into_iter().flatten().map(|(what, count)| format!("{} {what}", count.as_u64().unwrap_or(0))).collect();
+    let warnings: Vec<&str> = out["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str()).collect();
+    let mut said = Vec::new();
+    if !dropped.is_empty() {
+        said.push(format!("left out {}", dropped.join(", ")));
+    }
+    said.extend(warnings.iter().map(|w| w.to_string()));
+    (!said.is_empty()).then(|| format!("MIDI import: {}", said.join("; ")))
+}
+
 /// Paints the dialog and applies what is clicked to its options. Returns whether the dialog is
 /// done with (imported or cancelled).
 fn body(app: &mut LoopcraftApp, ui: &mut Ui, dialog: &mut Dialog) -> bool {
@@ -166,6 +181,76 @@ mod tests {
     }
 
     #[test]
+    fn a_file_dropped_on_a_pattern_stays_with_that_pattern_while_its_parts_are_chosen() {
+        let dir = sandbox("midipin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = file(&dir);
+        // Two patterns of the same name, told apart by a mark: a note on the third channel, C5 in
+        // the first and C6 in the second.
+        let mut session = Session::default();
+        session.execute("pattern.set", &json!({"pattern": 0, "name": "Twin"})).unwrap();
+        session.execute("note.add", &json!({"pattern": 0, "channel": 2, "start": 0, "key": 60})).unwrap();
+        session.execute("pattern.add", &json!({})).unwrap();
+        session.execute("pattern.set", &json!({"name": "Twin"})).unwrap();
+        session.execute("note.add", &json!({"pattern": 1, "channel": 2, "start": 0, "key": 72})).unwrap();
+        session.execute("pattern.select", &json!({"pattern": 0})).unwrap();
+        let (target, marker) = (session.project.channels[1].id, session.project.channels[2].id);
+        let mut rig = Rig::with(session, 0.05);
+        // Dropped on the piano roll showing the first Twin for the second channel: a file of two
+        // tracks asks which, naming that pattern and that channel as where they go.
+        let drop = |rig: &mut Rig| {
+            let app = rig.app();
+            let channel = app.session.project.channels.iter().position(|c| c.id == target).unwrap();
+            let (command, params) = crate::DragPayload::File(path.clone(), "midi".into()).on_piano(&app.session.project, channel, 0, 96).unwrap();
+            rig.run(command, params);
+            rig.frames(2);
+            assert!(rig.has("midiImport.go"), "the dialog is open");
+        };
+        let open = |rig: &Rig| rig.app().session.view.midi_import.as_ref().map(|dialog| (dialog.options.pattern, dialog.options.channel_id));
+        // The notes of the target channel in the pattern marked `mark`, and in all the others.
+        let notes = |rig: &Rig, mark: u8| {
+            let project = &rig.app().session.project;
+            let marked = |pattern: &loopcraft_project::Pattern| pattern.notes.get(&marker).is_some_and(|n| n.iter().any(|n| n.key == mark));
+            let count = |pattern: &loopcraft_project::Pattern| pattern.notes.get(&target).map_or(0, Vec::len);
+            let (inside, outside): (Vec<_>, Vec<_>) = project.patterns.iter().partition(|pattern| marked(pattern));
+            (inside.into_iter().map(count).sum::<usize>(), outside.into_iter().map(count).sum::<usize>())
+        };
+        drop(&mut rig);
+        assert_eq!(open(&rig), Some((Some(0), Some(target))));
+
+        // The pattern moves down and the channel to the end of the rack while the dialog is open:
+        // Import still puts the four notes in the first Twin, for that channel.
+        rig.run("pattern.moveDown", json!({"pattern": 0}));
+        rig.run("channel.move", json!({"channel": 1, "to": 3}));
+        assert_eq!(open(&rig), Some((Some(1), Some(target))));
+        rig.click("midiImport.go");
+        assert_eq!(notes(&rig, 60), (4, 0), "{}", rig.app().status);
+        let before = rig.app().session.project.clone();
+
+        // An undo may put another pattern of the same name where the dialog's was: it closes, with nothing imported.
+        drop(&mut rig);
+        rig.run("pattern.moveDown", json!({"pattern": 0}));
+        assert_eq!(open(&rig).map(|(pattern, _)| pattern), Some(Some(1)));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(open(&rig), None);
+        assert!(*rig.app().session.project == *before);
+        // It follows its pattern over one inserted before it, and closes when it is deleted.
+        drop(&mut rig);
+        rig.run("pattern.insert", json!({"pattern": 0}));
+        assert_eq!(open(&rig).map(|(pattern, _)| pattern), Some(Some(1)));
+        rig.run("pattern.remove", json!({"pattern": 1}));
+        rig.frames(2);
+        assert!(open(&rig).is_none() && !rig.has("midiImport.go"));
+        // The channel deleted closes it too.
+        rig.run("pattern.remove", json!({"pattern": 0}));
+        drop(&mut rig);
+        let at = rig.app().session.project.channels.iter().position(|c| c.id == target).unwrap();
+        rig.run("channel.remove", json!({"channel": at}));
+        assert_eq!(open(&rig), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_menu_item_opens_the_dialog_and_import_does_what_it_is_set_to() {
         let dir = sandbox("midiimport");
         std::fs::create_dir_all(&dir).unwrap();
@@ -208,6 +293,9 @@ mod tests {
         let session = &rig.app().session;
         let notes = &session.project.patterns[0].notes[&session.project.channels[session.channel].id];
         assert_eq!((notes.iter().map(|n| (n.start, n.key)).collect::<Vec<_>>(), session.view.midi_import.is_none()), (vec![(0, 60), (384, 64)], true));
+        // The part's volume and pan have no place in a pattern: the hint bar says they were left out.
+        rig.frames(1);
+        assert_eq!(rig.app().notice, "MIDI import: left out 2 controller changes a pattern has no place for");
 
         // Added to the project by markers: two channels, a pattern and a clip from each marker on.
         rig.h.state_mut().open_file(&path, "midi");
@@ -231,6 +319,8 @@ mod tests {
         rig.click("confirm.dontsave");
         let session = &rig.app().session;
         assert_eq!((session.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), session.song_mode), (vec!["Kick", "Lead"], true));
+        // (Everything of the file came in: there is nothing to say.)
+        assert!(rig.app().notice.is_empty(), "{}", rig.app().notice);
         rig.h.state_mut().open_file(&path, "midi");
         rig.frames(3);
         rig.click("midiImport.cancel");
@@ -255,6 +345,15 @@ mod tests {
     }
 
     #[test]
+    fn the_report_says_what_was_left_out_and_the_warnings() {
+        assert_eq!(report(&json!({"notes": 4, "dropped": {}, "warnings": []})), None);
+        assert_eq!(
+            report(&json!({"dropped": {"modulation (CC 1)": 2, "pitch bend": 1}, "warnings": ["the file is in 3/4: the project stays in 4/4"]})).as_deref(),
+            Some("MIDI import: left out 2 modulation (CC 1), 1 pitch bend; the file is in 3/4: the project stays in 4/4")
+        );
+    }
+
+    #[test]
     fn a_midi_file_dragged_out_of_the_browser_lands_where_it_is_let_go() {
         let dir = sandbox("mididrop");
         std::fs::create_dir_all(&dir).unwrap();
@@ -275,24 +374,31 @@ mod tests {
         assert_eq!((project.channels.len(), project.clips.iter().map(|c| (c.track, c.start)).collect::<Vec<_>>()), (8, vec![(0, 0), (7, 768)]));
         assert_eq!(project.markers.iter().map(|m| m.tick).collect::<Vec<_>>(), [384, 1152]);
 
-        // On the piano roll: a file of several tracks asks which, set to this channel's pattern…
-        drop(&mut app, dragged.on_piano(2)).unwrap();
+        // On the piano roll: a file of several tracks asks which, set to this channel's pattern and the tick dropped on…
+        let on_piano = |app: &LoopcraftApp, payload: &crate::DragPayload, tick| payload.on_piano(&app.session.project, 2, app.session.pattern, tick);
+        let offer = on_piano(&app, &dragged, 192);
+        drop(&mut app, offer).unwrap();
         let shown = app.session.view.midi_import.take().unwrap();
         assert_eq!((shown.options.mode, shown.options.channel, shown.parts.len(), app.session.project.channels.len()), (Mode::IntoPattern, Some(2), 2, 8));
-        // …and one of a single track goes straight in.
+        assert_eq!((shown.options.tick, shown.options.pattern), (192, Some(app.session.pattern)));
+        // …and one of a single track goes straight in, from there.
         let alone = dir.join("alone.mid").to_str().unwrap().to_string();
         let mut one = Session::default();
         for start in [0, 96] {
             one.execute("note.add", &json!({"channel": 0, "start": start, "key": 60})).unwrap();
         }
         one.execute("file.exportMidi", &json!({"path": alone, "what": "pattern"})).unwrap();
-        drop(&mut app, crate::DragPayload::File(alone, "midi".into()).on_piano(2)).unwrap();
+        let offer = on_piano(&app, &crate::DragPayload::File(alone, "midi".into()), 384);
+        drop(&mut app, offer).unwrap();
         let (project, pattern) = (&app.session.project, app.session.pattern);
-        assert_eq!((project.patterns[pattern].notes[&project.channels[2].id].len(), app.session.view.midi_import.is_none()), (2, true));
+        let starts: Vec<u32> = project.patterns[pattern].notes[&project.channels[2].id].iter().map(|n| n.start).collect();
+        assert_eq!((starts, app.session.view.midi_import.is_none()), (vec![384, 480], true));
+        // Its volume and pan have no place in a pattern: the hint bar says they were left out.
+        assert_eq!(app.notice, "MIDI import: left out 2 controller changes a pattern has no place for");
 
         // Anything else is nothing to the piano roll, and as it was to the rack and the playlist.
         let audio = crate::DragPayload::File("a.wav".into(), "audio".into());
-        assert!(audio.on_piano(0).is_none() && crate::DragPayload::Pattern(0).on_piano(0).is_none());
+        assert!(on_piano(&app, &audio, 0).is_none() && on_piano(&app, &crate::DragPayload::Plugin(loopcraft_project::PluginKind::Reverb), 0).is_none());
         assert_eq!((audio.on_rack(None, 0).map(|offer| offer.0), audio.on_playlist(0, 0).map(|offer| offer.0)), (Some("channel.add"), Some("record.import")));
         std::fs::remove_dir_all(&dir).unwrap();
     }

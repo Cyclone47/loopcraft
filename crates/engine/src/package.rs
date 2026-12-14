@@ -8,7 +8,7 @@ use std::path::Path;
 use loopcraft_audio::{PlayMode, song_secs, ticks_to_secs};
 use loopcraft_audiofile::{MP3_BITRATES, MP3_RATES, OGG_BITRATES, WavFormat, dither, encode_flac, encode_mp3, encode_ogg, encode_wav, zip};
 use loopcraft_dsp::{AudioBuffer, db_to_gain};
-use loopcraft_project::Project;
+use loopcraft_project::{Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -313,9 +313,10 @@ fn stems(project: &Project, o: &RenderOptions, path: &str) -> Vec<Part> {
     parts.into_iter().filter_map(part).collect()
 }
 
-/// The path of every file a channel plays: a sampler's sample, a SoundFont, each pad of a kit.
+/// The path of every file a plugin plays: a sampler's sample, a SoundFont, each pad of a kit, a
+/// convolution reverb's impulse response.
 fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
-    project.channels.iter_mut().flat_map(|c| c.plugin.files_mut())
+    project.plugins_mut().flat_map(Plugin::files_mut)
 }
 
 fn export_zip(s: &mut Session, p: &Value) -> Result<Value> {
@@ -503,12 +504,70 @@ mod tests {
     }
 
     #[test]
+    fn a_convolution_reverb_echoes_its_impulse_response_file_which_packages_carry() {
+        let dir = temp("impulse");
+        // The response is one echo a tenth of a second late, at a rate of its own.
+        let mut echo = vec![0.0f32; 1600];
+        echo[800] = 0.5;
+        let file = dir.join("echo.wav");
+        std::fs::write(&file, encode_wav(&AudioBuffer { sample_rate: 8000, channels: vec![echo] }, WavFormat::Float32)).unwrap();
+        let mut s = Session::default();
+        let mut click = vec![0.0f32; 64];
+        click[0] = 0.5;
+        s.add_sample("click", AudioBuffer { sample_rate: 22050, channels: vec![click] });
+        sampler(&mut s, "click", 0);
+        let dry = render(&s);
+        run(&mut s, "mixer.addEffect", json!({"insert": 0, "kind": "convolution"}));
+        let slot = s.project.mixer[0].effects.len() - 1;
+        run(&mut s, "mixer.effect", json!({"insert": 0, "slot": slot, "param": "mix", "value": 1.0}));
+        let hall = render(&s);
+        let loaded = run(&mut s, "mixer.effect", json!({"insert": 0, "slot": slot, "sample": file.to_str().unwrap()}));
+        assert_eq!(loaded["warnings"], json!([]));
+        let wet = render(&s);
+        let loudest =
+            |audio: &AudioBuffer| audio.channels[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|(i, s)| (i, s.abs())).unwrap();
+        let ((click_at, click_peak), (echo_at, echo_peak)) = (loudest(&dry), loudest(&wet));
+        // Fully wet: nothing but the echo, 2205 frames after the click, about as loud.
+        assert!(
+            echo_at.abs_diff(click_at + 2205) <= 2 && echo_peak > click_peak * 0.4 && echo_peak < click_peak * 1.2,
+            "{click_at} {click_peak} {echo_at} {echo_peak}"
+        );
+        assert!(wet.channels[0][..click_at + 2150].iter().all(|x| x.abs() < click_peak * 0.05) && wet != hall);
+
+        // The package holds the response and the reverb points at it.
+        let out = run(&mut s, "file.exportZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        assert!(out["samples"] == 2 && out["warnings"] == json!([]), "{out}");
+        let entries = zip::read(&std::fs::read(dir.join("song.zip")).unwrap()).unwrap();
+        assert!(entries.iter().any(|(name, _)| name == "samples/echo.wav"));
+        let packaged: Project = serde_json::from_slice(&entries[0].1).unwrap();
+        assert_eq!(packaged.mixer[0].effects[slot].plugin.sample, "samples/echo.wav");
+        std::fs::remove_file(&file).unwrap();
+        let mut t = Session::default();
+        let opened = run(&mut t, "file.openZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        assert!(opened["samples"] == 2 && opened["warnings"] == json!([]), "{opened}");
+        assert!(Path::new(&t.project.mixer[0].effects[slot].plugin.sample).is_file() && render(&t) == wet, "the same echo, from the unpacked file");
+
+        // A response whose file is gone opens with a warning and plays the synthesised space.
+        let mut u = Session::default();
+        let warnings = u.replace_project((*s.project).clone(), None);
+        assert!(warnings.iter().any(|w| w.contains("echo.wav")), "{warnings:?}");
+        u.add_sample("click", s.sample("click").unwrap().as_ref().clone());
+        assert!(render(&u) == hall, "the synthesised hall instead");
+        // Only an effect that plays a file takes one.
+        run(&mut s, "mixer.addEffect", json!({"insert": 0, "kind": "reverb"}));
+        let other = json!({"insert": 0, "slot": slot + 1, "sample": file.to_str().unwrap()});
+        assert!(matches!(s.execute("mixer.effect", &other), Err(Error::BadParam(_))));
+        assert!(matches!(s.execute("mixer.effect", &json!({"insert": 0, "slot": slot, "sample": 3})), Err(Error::BadParam(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn malformed_and_hostile_packages_are_errors_and_write_nothing() {
         let dir = temp("hostile").join("inner");
         std::fs::create_dir_all(&dir).unwrap();
         let project = |sample: &str| {
             let mut p = Project::default();
-            p.add_channel(Channel { plugin: Plugin { sample: sample.to_string(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() });
+            p.add_channel(Channel { plugin: Plugin { sample: sample.to_string(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
             serde_json::to_vec(&p).unwrap()
         };
         let package = |sample: &str| zip::write(&[(PROJECT_ENTRY, project(sample)), (sample, encode_wav(&tone(220.0), WavFormat::Pcm16))]).unwrap();

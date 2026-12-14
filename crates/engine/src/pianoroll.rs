@@ -1,6 +1,6 @@
 //! Piano-roll tools: quantize, legato, chords, arpeggios, strumming, humanising, flipping, scale
 //! snapping, slicing, chopping, thinning and gluing, the claw machine and flams, the level tools (scale levels, an LFO over
-//! velocity, pan or fine pitch) and the per-note switches and amounts (mute, slide, fine pitch,
+//! velocity, pan, fine pitch, filter cutoff or resonance) and the per-note switches and amounts (mute, slide, fine pitch,
 //! transpose, length, and all of them at once in `note.props`). Each addresses `channel?`,
 //! `pattern?` and `indexes?` (every note when omitted) like `note.edit`; `note.stamp` lays down a
 //! chord or a scale run from one root. Chord and scale spellings are the textbook interval tables;
@@ -66,7 +66,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", field? (velocity|pan|fine, default velocity), multiply? (0–4, default 1), offset? (-1–1 of the field's range, default 0), tension? (-1–1: bends the levels up or down before they are scaled)"
+            ", field? (velocity|pan|fine|cutoff|resonance, default velocity), multiply? (0–4, default 1), offset? (-1–1 of the field's range, default 0), tension? (-1–1: bends the levels up or down before they are scaled)"
         ),
         scale_levels,
     ),
@@ -76,7 +76,7 @@ pub const COMMANDS: &[Command] = &[
         "",
         "",
         addressed!(
-            ", field? (velocity|pan|fine, default velocity), shape? (sine|triangle|saw|random), rate (beats a cycle, 0.0625–64), depth (0–1 of the field's range), phase? (0–1 of a cycle), center? (the level it swings around, in the field's units; each note's own when omitted), seed? (integer, for the random shape)"
+            ", field? (velocity|pan|fine|cutoff|resonance, default velocity), shape? (sine|triangle|saw|random), rate (beats a cycle, 0.0625–64), depth (0–1 of the field's range), phase? (0–1 of a cycle), center? (the level it swings around, in the field's units; each note's own when omitted), seed? (integer, for the random shape)"
         ),
         lfo,
     ),
@@ -145,7 +145,9 @@ pub const COMMANDS: &[Command] = &[
         "Note properties",
         "",
         "",
-        addressed!(", velocity? (0–1), pan? (-1–1), fine? (cents), start?, len? (ticks), muted?, slide?, relative? (the numbers are added to each note's own)"),
+        addressed!(
+            ", velocity? (0–1), pan? (-1–1), fine? (cents), cutoff? and resonance? (-1–1, added to the instrument's filter knobs), start?, len? (ticks), muted?, slide?, relative? (the numbers are added to each note's own)"
+        ),
         props,
     ),
     cmd(
@@ -525,7 +527,13 @@ fn snap_to(s: &mut Session, p: &Value, root: &str, kind: &str) -> Result<Value> 
 type Level = (f32, f32, fn(&mut Note) -> &mut f32);
 
 /// The levels by the names the lane and its tools know them by; the first is the default.
-const LEVELS: &[(&str, Level)] = &[("velocity", (0.0, 1.0, |n| &mut n.vel)), ("pan", (-1.0, 1.0, |n| &mut n.pan)), ("fine", (-100.0, 100.0, |n| &mut n.fine))];
+const LEVELS: &[(&str, Level)] = &[
+    ("velocity", (0.0, 1.0, |n| &mut n.vel)),
+    ("pan", (-1.0, 1.0, |n| &mut n.pan)),
+    ("fine", (-100.0, 100.0, |n| &mut n.fine)),
+    ("cutoff", (-1.0, 1.0, |n| &mut n.cutoff)),
+    ("resonance", (-1.0, 1.0, |n| &mut n.resonance)),
+];
 
 fn level(p: &Value) -> Result<Level> {
     choice(p, "field", LEVELS, LEVELS.first().map(|named| named.1))
@@ -1122,7 +1130,7 @@ mod tests {
     #[test]
     fn notes_saved_before_the_new_properties_load_with_them_off() {
         let old: Note = serde_json::from_value(json!({"start": 48, "len": 24, "key": 64, "vel": 0.5, "pan": -0.25})).unwrap();
-        assert_eq!(old, Note { start: 48, len: 24, key: 64, vel: 0.5, pan: -0.25, fine: 0.0, muted: false, slide: false });
+        assert_eq!(old, Note { start: 48, len: 24, key: 64, vel: 0.5, pan: -0.25, fine: 0.0, cutoff: 0.0, resonance: 0.0, muted: false, slide: false });
     }
 
     #[test]
@@ -1392,9 +1400,16 @@ mod tests {
     #[test]
     fn props_set_everything_at_once_or_change_it_by_an_amount() {
         let mut s = session(&[(0, 24, 60), (48, 24, 62)]);
-        let all = json!({"velocity": 0.5, "pan": -0.25, "fine": 30, "start": 12, "len": 36, "muted": true, "slide": true, "indexes": [0]});
+        let all = json!({"velocity": 0.5, "pan": -0.25, "fine": 30, "cutoff": -0.5, "resonance": 0.25, "start": 12, "len": 36, "muted": true, "slide": true, "indexes": [0]});
         assert_eq!(run(&mut s, "note.props", all)["changed"], 1);
-        assert_eq!(stored(&s)[0], Note { start: 12, len: 36, key: 60, vel: 0.5, pan: -0.25, fine: 30.0, muted: true, slide: true });
+        assert_eq!(
+            stored(&s)[0],
+            Note { start: 12, len: 36, key: 60, vel: 0.5, pan: -0.25, fine: 30.0, cutoff: -0.5, resonance: 0.25, muted: true, slide: true }
+        );
+        // Relative filter changes stop at the ends of their range.
+        run(&mut s, "note.props", json!({"relative": true, "cutoff": -2, "resonance": 1, "indexes": [0]}));
+        assert_eq!((stored(&s)[0].cutoff, stored(&s)[0].resonance), (-1.0, 1.0));
+        run(&mut s, "edit.undo", json!({}));
         assert_eq!(run(&mut s, "note.props", json!({"relative": true, "velocity": 0.75, "start": -30, "len": -100, "fine": -50}))["changed"], 2);
         assert_eq!((notes(&s), levels(&s, |n| n.fine), stored(&s)[0].vel), (vec![(0, 1, 60), (18, 1, 62)], vec![-20.0, -50.0], 1.0));
         assert!(stored(&s)[0].muted && !stored(&s)[1].muted, "what was not given stays");

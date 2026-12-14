@@ -37,7 +37,9 @@ bound on your machine.
 Some keys belong to one window and are on that window's page: the piano roll's
 <kbd>Ctrl</kbd>+<kbd>Q</kbd> to quantise and <kbd>Ctrl</kbd>+<kbd>A</kbd> to select all, the arrow
 keys that transpose. They are not commands of their own, so they are not in the generated table
-and the shortcut editor does not list them.
+and the shortcut editor does not list them. The editing keys of the piano roll's grid cursor
+(`pianoRoll.addNote` and the rest) are commands, and are listed and rebound like any other; they
+run only while the grid has the keyboard (see [the piano roll](piano-roll.md#from-the-keyboard)).
 
 ## Known limits
 

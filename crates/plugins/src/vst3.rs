@@ -17,13 +17,13 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
+use loopcraft_audio::hosted::{Note, Plugin as Played, Saver, Touch, Transport};
 use vst3::Steinberg::Vst::{
-    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Event, Event_, Event__type0, IAudioProcessor, IAudioProcessorTrait, IComponent,
-    IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait, IEventList,
-    IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait, MediaTypes_,
-    NoteOffEvent, NoteOnEvent, ParamID, ParamValue, PolyPressureEvent, ProcessData, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement, String128,
-    SymbolicSampleSizes_, ViewType,
+    AudioBusBuffers, AudioBusBuffers__type0, BusDirections_, BusInfo, Chord, Event, Event_, Event__type0, FrameRate, IAudioProcessor, IAudioProcessorTrait,
+    IComponent, IComponentHandler, IComponentHandlerTrait, IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait,
+    IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
+    MediaTypes_, NoteOffEvent, NoteOnEvent, ParamID, ParamValue, PolyPressureEvent, ProcessContext, ProcessContext_, ProcessData, ProcessModes_, ProcessSetup,
+    SpeakerArr, SpeakerArrangement, String128, SymbolicSampleSizes_, ViewType,
 };
 use vst3::Steinberg::{
     FUnknown, IBStream, IBStream_, IBStreamTrait, IPlugFrame, IPlugFrameTrait, IPlugView, IPlugViewTrait, IPluginBaseTrait, IPluginFactory, IPluginFactory2,
@@ -63,15 +63,21 @@ unsafe impl Sync for Module {}
 
 static MODULES: Mutex<Vec<(PathBuf, Weak<Module>)>> = Mutex::new(Vec::new());
 
+/// A C character as its byte. `c_char` is `i8` on some targets and `u8` on others, so this
+/// reinterprets the bits instead of casting (where it is `u8` already, a cast is a needless one).
+pub(crate) fn byte(c: std::ffi::c_char) -> u8 {
+    u8::from_ne_bytes(c.to_ne_bytes())
+}
+
 /// The text in a fixed C string field of the plugin's.
 fn field(chars: &[std::ffi::c_char]) -> String {
-    let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| *c as u8).collect();
+    let bytes: Vec<u8> = chars.iter().take_while(|c| **c != 0).map(|c| byte(*c)).collect();
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// A class id as 32 hex digits, and back.
 pub fn hex(cid: &TUID) -> String {
-    cid.iter().map(|b| format!("{:02X}", *b as u8)).collect()
+    cid.iter().map(|b| format!("{:02X}", byte(*b))).collect()
 }
 
 fn from_hex(text: &str) -> Option<TUID> {
@@ -438,41 +444,73 @@ impl IEventListTrait for Events {
     }
 }
 
-/// One parameter's change for a block: one point, at its start.
+/// The most points one parameter's queue holds in a block; past it a point is refused.
+const MAX_POINTS: usize = 16;
+
+/// One parameter's changes in a block: (frame, value 0..1) points, in room made once.
 struct Queue {
-    point: Cell<(ParamID, ParamValue)>,
+    id: Cell<ParamID>,
+    points: RefCell<Vec<(int32, ParamValue)>>,
 }
 
 impl Class for Queue {
     type Interfaces = (IParamValueQueue,);
 }
 
+impl Queue {
+    fn new() -> ComWrapper<Queue> {
+        ComWrapper::new(Queue { id: Cell::new(0), points: RefCell::new(Vec::with_capacity(MAX_POINTS)) })
+    }
+
+    /// Starts the queue over for parameter `id`, with no points.
+    fn reset(&self, id: ParamID) {
+        self.id.set(id);
+        self.points.borrow_mut().clear();
+    }
+}
+
 impl IParamValueQueueTrait for Queue {
     unsafe fn getParameterId(&self) -> ParamID {
-        self.point.get().0
+        self.id.get()
     }
 
     unsafe fn getPointCount(&self) -> int32 {
-        1
+        self.points.borrow().len() as int32
     }
 
     unsafe fn getPoint(&self, index: int32, offset: *mut int32, value: *mut ParamValue) -> tresult {
+        let points = self.points.borrow();
         // SAFETY: the plugin hands where to put the point.
-        match (index, unsafe { offset.as_mut() }, unsafe { value.as_mut() }) {
-            (0, Some(offset), Some(value)) => {
-                (*offset, *value) = (0, self.point.get().1);
+        match (usize::try_from(index).ok().and_then(|i| points.get(i)), unsafe { offset.as_mut() }, unsafe { value.as_mut() }) {
+            (Some(point), Some(offset), Some(value)) => {
+                (*offset, *value) = *point;
                 kResultOk
             }
             _ => kInvalidArgument,
         }
     }
 
-    unsafe fn addPoint(&self, _offset: int32, _value: ParamValue, _index: *mut int32) -> tresult {
-        kResultFalse
+    unsafe fn addPoint(&self, offset: int32, value: ParamValue, index: *mut int32) -> tresult {
+        let mut points = self.points.borrow_mut();
+        // Kept in frame order; one at a frame already held takes its place.
+        let at = points.partition_point(|(o, _)| *o < offset);
+        if let Some(point) = points.get_mut(at).filter(|(o, _)| *o == offset) {
+            point.1 = value;
+        } else if points.len() < MAX_POINTS {
+            points.insert(at, (offset, value));
+        } else {
+            return kResultFalse;
+        }
+        // SAFETY: where the plugin wants the point's index, if anywhere.
+        if let Some(index) = unsafe { index.as_mut() } {
+            *index = at as int32;
+        }
+        kResultOk
     }
 }
 
-/// The parameter changes of one block: as many of `queues` as `count` says, each made once.
+/// The parameter changes of one block, either way: as many of `queues` as `count` says, each made
+/// once. The host fills the ones it hands the plugin; the plugin adds to the ones it reports.
 struct Changes {
     queues: Vec<ComWrapper<Queue>>,
     count: Cell<usize>,
@@ -480,6 +518,28 @@ struct Changes {
 
 impl Class for Changes {
     type Interfaces = (IParameterChanges,);
+}
+
+impl Changes {
+    fn new() -> ComWrapper<Changes> {
+        ComWrapper::new(Changes { queues: (0..MAX_EDITS).map(|_| Queue::new()).collect(), count: Cell::new(0) })
+    }
+
+    /// The index of parameter `id`'s queue: the one it has, else the next free one, if any is.
+    fn queue(&self, id: ParamID) -> Option<usize> {
+        let count = self.count.get();
+        if let Some(held) = self.queues.iter().take(count).position(|q| q.id.get() == id) {
+            return Some(held);
+        }
+        self.queues.get(count)?.reset(id);
+        self.count.set(count + 1);
+        Some(count)
+    }
+
+    /// Lets go of every queue, for the next block.
+    fn clear(&self) {
+        self.count.set(0);
+    }
 }
 
 impl IParameterChangesTrait for Changes {
@@ -492,8 +552,16 @@ impl IParameterChangesTrait for Changes {
         found.and_then(|queue| queue.as_com_ref::<IParamValueQueue>()).map_or(ptr::null_mut(), |queue| queue.as_ptr())
     }
 
-    unsafe fn addParameterData(&self, _id: *const ParamID, _index: *mut int32) -> *mut IParamValueQueue {
-        ptr::null_mut()
+    unsafe fn addParameterData(&self, id: *const ParamID, index: *mut int32) -> *mut IParamValueQueue {
+        // SAFETY: the plugin hands the parameter's id.
+        let Some(id) = (unsafe { id.as_ref() }) else { return ptr::null_mut() };
+        let Some(at) = self.queue(*id) else { return ptr::null_mut() };
+        // SAFETY: where the plugin wants the queue's index, if anywhere.
+        if let Some(index) = unsafe { index.as_mut() } {
+            *index = at as int32;
+        }
+        // SAFETY: our own lookup, of a queue now among those counted.
+        unsafe { self.getParameterData(at as int32) }
     }
 }
 
@@ -534,12 +602,15 @@ pub(crate) struct Editor {
 }
 
 /// One copy of a plugin, set up to play at one rate.
+///
+/// Its fields are let go in the order they are declared: the processor before the component it
+/// is part of, as VST3 wants.
 pub struct Instance {
     module: Arc<Module>,
-    component: ComPtr<IComponent>,
     processor: ComPtr<IAudioProcessor>,
     /// Its edit controller: a class of its own, or the component itself.
     controller: Option<ComPtr<IEditController>>,
+    component: ComPtr<IComponent>,
     separate: bool,
     /// The two ends of the component's connection to its controller, while they are connected.
     connected: Option<(ComPtr<IConnectionPoint>, ComPtr<IConnectionPoint>)>,
@@ -899,8 +970,12 @@ pub struct Vst3 {
     handle: u64,
     instrument: bool,
     processing: bool,
+    /// The rate it plays at.
+    rate: f64,
     events: ComWrapper<Events>,
     changes: ComWrapper<Changes>,
+    /// The parameter changes it reports in a block.
+    reported: ComWrapper<Changes>,
     /// The sound handed to an effect, and room for output channels past the render's two.
     input: Vec<Vec<f32>>,
     extra: Vec<Vec<f32>>,
@@ -919,26 +994,27 @@ pub fn load(path: &Path, id: &str, state: &[u8], rate: f32, max_block: usize) ->
         let module = Module::open(&path)?;
         let instrument = module.plugins.iter().find(|d| d.id == id).is_some_and(|d| d.instrument);
         let instance = Instance::new(&module, &id, &state, rate, max_block, instrument)?;
-        Ok(Box::new(Vst3::new(instance, instrument, max_block)) as Box<dyn Played>)
+        Ok(Box::new(Vst3::new(instance, instrument, rate, max_block)) as Box<dyn Played>)
     })?
 }
 
 impl Vst3 {
-    fn new(instance: Instance, instrument: bool, max_block: usize) -> Vst3 {
+    fn new(instance: Instance, instrument: bool, rate: f32, max_block: usize) -> Vst3 {
         let ins = instance.ins.first().copied().unwrap_or(0).max(0) as usize;
         let outs = instance.outs.first().copied().unwrap_or(0).max(0) as usize;
         let handle = NEXT.fetch_add(1, Ordering::Relaxed);
         let instance = Arc::new(instance);
         INSTANCES.lock().unwrap_or_else(PoisonError::into_inner).push((handle, Arc::downgrade(&instance)));
         let room = |n: usize| (0..n).map(|_| vec![0.0; max_block]).collect::<Vec<_>>();
-        let queues = (0..MAX_EDITS).map(|_| ComWrapper::new(Queue { point: Cell::new((0, 0.0)) })).collect();
         Vst3 {
             instance: Some(instance),
             handle,
             instrument,
             processing: false,
+            rate: f64::from(rate),
             events: ComWrapper::new(Events { list: RefCell::new(Vec::with_capacity(512)) }),
-            changes: ComWrapper::new(Changes { queues, count: Cell::new(0) }),
+            changes: Changes::new(),
+            reported: Changes::new(),
             input: room(ins),
             extra: room(outs.saturating_sub(2)),
             in_ptrs: Vec::with_capacity(ins),
@@ -947,8 +1023,38 @@ impl Vst3 {
     }
 }
 
+/// Where the song is, as VST3 tells a plugin playing at `rate`: its tempo, signature, play state
+/// and position in samples and in quarter notes. No loop, and no clock but the song's, is told.
+fn context_of(t: &Transport, rate: f64) -> ProcessContext {
+    use ProcessContext_::StatesAndFlags_ as flag;
+    let music = |quarters: f64| if quarters.is_finite() { quarters } else { 0.0 };
+    #[allow(clippy::unnecessary_cast)] // C enum is u32 on Unix, i32 on Windows MSVC.
+    let known = (flag::kTempoValid | flag::kTimeSigValid | flag::kProjectTimeMusicValid | flag::kBarPositionValid) as u32;
+    #[allow(clippy::unnecessary_cast)]
+    let playing = if t.playing { flag::kPlaying as u32 } else { 0 };
+    ProcessContext {
+        state: known | playing,
+        sampleRate: rate,
+        // The render's own count of frames: one played is one more, however the seconds round.
+        projectTimeSamples: t.samples.max(0),
+        systemTime: 0,
+        continousTimeSamples: 0,
+        projectTimeMusic: music(t.quarters),
+        barPositionMusic: music(t.bar_start),
+        cycleStartMusic: 0.0,
+        cycleEndMusic: 0.0,
+        tempo: if t.tempo.is_finite() && t.tempo > 0.0 { t.tempo } else { 120.0 },
+        timeSigNumerator: i32::try_from(t.beats.max(1)).unwrap_or(i32::MAX),
+        timeSigDenominator: i32::try_from(t.unit.max(1)).unwrap_or(i32::MAX),
+        chord: Chord { keyNote: 0, rootNote: 0, chordMask: 0 },
+        smpteOffsetSubframes: 0,
+        frameRate: FrameRate { framesPerSecond: 0, flags: 0 },
+        samplesToNextClock: 0,
+    }
+}
+
 impl Played for Vst3 {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         let Some(instance) = self.instance.as_ref().filter(|i| i.crash().is_none()) else {
             if self.instrument {
                 l.fill(0.0);
@@ -996,14 +1102,16 @@ impl Played for Vst3 {
             }));
         }
         // The edits its editor made since the last block, at its start.
-        let mut count = 0;
+        self.changes.clear();
         if let Ok(mut edits) = instance.edits.try_lock() {
-            for ((id, value), queue) in edits.drain(..).zip(&self.changes.queues) {
-                queue.point.set((id, value));
-                count += 1;
+            for (id, value) in edits.drain(..) {
+                if let Some(queue) = self.changes.queue(id).and_then(|at| self.changes.queues.get(at)) {
+                    queue.points.borrow_mut().push((0, value));
+                }
             }
         }
-        self.changes.count.set(count);
+        // Room for the changes it reports (its meters, say), which are not read yet.
+        self.reported.clear();
 
         let ins = self.input.len();
         for (i, side) in self.input.iter_mut().enumerate() {
@@ -1038,7 +1146,9 @@ impl Played for Vst3 {
             let channels = declared.min(self.out_ptrs.len());
             *first = bus(&mut self.out_ptrs, channels);
         }
-        let (events, changes) = (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>());
+        let (events, changes, reported) =
+            (self.events.as_com_ref::<IEventList>(), self.changes.as_com_ref::<IParameterChanges>(), self.reported.as_com_ref::<IParameterChanges>());
+        let mut context = context_of(transport, self.rate);
         let mut data = ProcessData {
             processMode: ProcessModes_::kRealtime as i32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -1048,10 +1158,10 @@ impl Played for Vst3 {
             inputs: inputs.as_mut_ptr(),
             outputs: outputs.as_mut_ptr(),
             inputParameterChanges: changes.map_or(ptr::null_mut(), |c| c.as_ptr()),
-            outputParameterChanges: ptr::null_mut(),
+            outputParameterChanges: reported.map_or(ptr::null_mut(), |c| c.as_ptr()),
             inputEvents: events.map_or(ptr::null_mut(), |e| e.as_ptr()),
             outputEvents: ptr::null_mut(),
-            processContext: ptr::null_mut(),
+            processContext: &mut context,
         };
         if self.instrument || declared == 0 {
             l[..frames].fill(0.0);
@@ -1087,8 +1197,12 @@ impl Played for Vst3 {
     }
 
     fn save(&mut self) -> Option<Vec<u8>> {
+        self.saver().and_then(|read| read())
+    }
+
+    fn saver(&self) -> Option<Saver> {
         let instance = self.instance.clone()?;
-        main_thread::run(move || instance.save()).ok().flatten()
+        Some(Box::new(move || main_thread::run(move || instance.save()).ok().flatten()))
     }
 
     fn handle(&self) -> u64 {

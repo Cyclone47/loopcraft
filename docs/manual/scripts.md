@@ -71,8 +71,9 @@ step is kept. What a script runs while you record is not recorded twice.
 
 Your scripts are kept in the `scripts` folder of the user data folder
 ([Troubleshooting](troubleshooting.md) says where that is). **Tools ▸ Scripts** lists them: a
-click runs one; when it fails, the Script output window opens on the line that failed.
-**Tools ▸ Scripts ▸ Open scripts folder** shows the folder, where you can edit them in any text
+click runs one; when it fails, the Script output window opens on the line that failed. Give a
+script a key in **Options ▸ Keyboard shortcuts** ([Keyboard shortcuts](interface.md#keyboard-shortcuts))
+and the key runs it the same way. **Tools ▸ Scripts ▸ Open scripts folder** shows the folder, where you can edit them in any text
 editor, copy them from a friend or delete them.
 
 From the command line:
@@ -160,7 +161,7 @@ repeat 999 {
 
 - There is no arithmetic and no `if` beyond `stop if`, which ends the whole script, not a repeat.
 - Variables typed into the prompt last until you close LoopCraft; a script's own end with it.
-- Your scripts cannot be given keyboard shortcuts yet; run them from **Tools ▸ Scripts**.
+- A script's keyboard shortcut is kept by its name: a renamed script needs its key given again.
 - A recorded macro replays commands, not the pointer: a drag that depends on where things were on
   screen replays what it did to the project, which is what you want almost always.
 - **Script output** keeps the last 500 lines, and of an answer longer than 4 KB only its size.

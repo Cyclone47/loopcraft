@@ -81,8 +81,8 @@ An idle app asks for no frame either way (`perf::an_idle_app_stops_painting_and_
 | Mixer | Full: Left and Right go to the same control of the next strip (the mixer scrolls along), Up and Down along a strip, Tab through every control; the effect slots by Tab | Full; meters are not told |
 | Plugin windows, channel settings | Knobs, selectors, presets, pages. The drum pads are one Tab stop: arrows from pad to pad, Enter or Space strikes | Full; envelope and spectrum drawings are not told |
 | Settings, export, pickers, tools, prompts and questions | Full | Full |
-| Piano roll | Tools, strip and menus. On the grid a cursor: arrows move it (Ctrl a bar, an octave), Enter or Insert writes a note, Delete removes, Shift+arrows select, Alt+arrows move the selection, + and − change its length | Summary on the grid and, as its value, where the cursor is ("C5, bar 2 beat 3"); notes in sight as list items (pitch, place, length, selected), read-only |
-| Playlist | Tools; the pattern list (one Tab stop, Up and Down); the track headers (all one Tab stop before the grid: Up and Down from track to track, Left and Right along a header, Enter on a name renames); clip menu buttons. The ruler is no Tab stop (all it does, it does where the pointer is). On the grid a cursor as above, on a track: Enter or Insert places the selected pattern | Summary on the grid and where the cursor is ("track 2, bar 5 beat 1"); clips in sight as list items (name, track, place, length, selected), read-only |
+| Piano roll | Tools, strip and menus. On the grid a cursor: arrows move it (Ctrl a bar, an octave), Shift+arrows select; Insert writes a note, Enter selects the note under it (or writes one), Alt+arrows move the selection a step or a semitone (Ctrl as well: a bar, an octave), = and − change its length, Delete removes. The editing keys are commands (`pianoRoll.*`): an undo step each, and rebindable | Summary on the grid and, as its value, where the cursor is, the note under it, how many are selected and what the last editing key did ("Note added. C5, bar 2 beat 3, on a note 2 steps long"); notes in sight as list items (pitch, place, length, selected), read-only |
+| Playlist | Tools; the pattern list (one Tab stop, Up and Down from pattern to pattern; Space selects the pattern for placing, Enter opens it for editing, Right goes to its Open for editing key); the track headers (all one Tab stop before the grid: Up and Down from track to track, Left and Right along a header, Enter on a name renames); clip menu buttons. The ruler is no Tab stop (all it does, it does where the pointer is). On the grid a cursor as above, on a track: Enter or Insert places the selected pattern | Each pattern in the list as a button named by the pattern, pressed while it is the one selected for placing (pressing it selects it), and beside it a button "Open *name* for editing"; summary on the grid and where the cursor is ("track 2, bar 5 beat 1"); clips in sight as list items (name, track, place, length, selected), read-only |
 | Audio editor, automation editor | Buttons and knobs; the drawings as above | Buttons and knobs only |
 
 ## Small targets
@@ -106,8 +106,9 @@ their drawing is their hit area:
 ## What is missing
 
 1. A session with a real screen reader on each platform, and fixes for what it finds. Whether a
-   reader speaks the cursor of the piano roll and the playlist as it moves (it is the grid's
-   value, which changes under the focus) is the first thing to listen for.
+   reader speaks the cursor of the piano roll and the playlist as it moves, and what a piano roll
+   key did to a note (both are the grid's value, which changes under the focus), is the first
+   thing to listen for. The playlist's grid does not yet say what a key did.
 2. Actions on the notes and clips a screen reader lists (they are read-only), and the handles that
    only a drag moves: a note's or clip's start, fades, gain, automation points, the velocity lane.
 3. Groups in the tree (a rack row, a mixer strip, a window's page) instead of names that repeat the owner.

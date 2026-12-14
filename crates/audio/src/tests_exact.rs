@@ -62,10 +62,15 @@ fn effect(kind: PluginKind) -> u64 {
 /// project: pinned where the others are, for the same reason. The effects' was re-taken once,
 /// when a tail that has died away under [`fx::FAINT`] began to be let go in silence: with that
 /// floor at zero the value before, 0x7a17_656d_2575_265f, still holds (the half second of silence
-/// in it is where ten of the effects' last bits, 300 dB down, became zeros).
+/// in it is where ten of the effects' last bits, 300 dB down, became zeros). The effects' and the
+/// stress project's were re-taken again when the Lo-Fi's hiss and crackle began to follow the
+/// transport: they now come in over the first 20 ms the song plays (0x7525_d576_8246_e15b and
+/// 0xa31e_6bf0_cbea_c763). And again when the Envelope Controller joined the effects: it is one
+/// more in the list, and the stress project hands its tracks their effects by place in that list.
+/// With it left out of the list, the Lo-Fi's values still hold.
 const INSTRUMENTS: u64 = 0x1003_0e9d_02fe_bf92;
-const EFFECTS: u64 = 0x9db3_7b77_064c_a679;
-const STRESS: u64 = 0x98d1_b98f_d057_ef03;
+const EFFECTS: u64 = 0x482f_b354_a8f7_b577;
+const STRESS: u64 = 0x4c99_f9e5_a00a_c46f;
 
 #[test]
 fn every_instrument_and_effect_is_what_it_was_bit_for_bit() {

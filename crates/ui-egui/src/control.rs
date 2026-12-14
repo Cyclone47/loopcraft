@@ -29,6 +29,12 @@
 //! A `ui.click` by id on a control that a scroll area has out of sight (a row far down a menu or
 //! a list; `ui.widgets` lists those too) scrolls it into sight first, then clicks it and replies.
 //!
+//! Requests are answered in the app's frames. A request no frame takes on within two seconds
+//! (`UNDRAWN_AFTER`) is given up on, and never carried out: the window isn't being drawn, which
+//! is the case on some systems while it is minimised or hidden or the screen is off or locked (a
+//! Wayland compositor sends no frames to a window nobody can see). The reply says so at once
+//! rather than after the 30 s (`ANSWER_WITHIN`) a request that was taken on may take.
+//!
 //! `ui.widgets` is answered after the frame that follows the request: that frame notes the value
 //! each control tells, which no other frame spends anything on (without a screen reader nothing is
 //! told at all), and the list is of the controls as that frame laid them out.
@@ -280,6 +286,10 @@ impl LoopcraftApp {
         }
         let requests: Vec<_> = self.control.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for req in requests {
+            // Its requester gave up waiting for a frame (see `ask`): it is not carried out late.
+            if !req.take() {
+                continue;
+            }
             if req.method == "ui.widgets" {
                 // Answered next frame: this one notes what each control tells (only now, as it costs).
                 self.focus.reading = true;
@@ -319,5 +329,86 @@ impl LoopcraftApp {
                 Err(e) => json!({"ok": false, "error": format!("{path}: {e}")}),
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    use loopcraft_engine::Session;
+    use serde_json::{Value, json};
+
+    use crate::rig::{Rig, scratch_data};
+    use crate::{UNDRAWN, ask_within};
+
+    fn rig() -> Rig {
+        scratch_data();
+        Rig::with(Session::default(), 0.25)
+    }
+
+    fn tempo(rig: &Rig) -> f32 {
+        rig.app().session.project.tempo
+    }
+
+    fn set_tempo() -> Value {
+        json!({"command": "transport.tempo", "params": {"bpm": 133}})
+    }
+
+    #[test]
+    fn a_request_no_frame_takes_on_fails_fast_with_the_reason_and_is_never_carried_out() {
+        let mut rig = rig();
+        let before = tempo(&rig);
+        let requests = rig.requests();
+        let started = Instant::now();
+        // No frame runs while it waits, as for a window that isn't being drawn.
+        let asker =
+            std::thread::spawn(move || ask_within(&requests, "engine.execute", set_tempo(), || {}, Duration::from_millis(100), Duration::from_secs(30)));
+        let reply = asker.join().unwrap();
+        assert_eq!(reply, json!({"ok": false, "error": UNDRAWN}));
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+
+        // The window is drawn again: what was given up on does not happen late.
+        rig.frames(3);
+        assert_eq!(tempo(&rig), before);
+        // And the next request is answered as ever.
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        assert_eq!(tempo(&rig), 133.0);
+    }
+
+    #[test]
+    fn a_request_is_answered_by_the_frame_it_wakes() {
+        let mut rig = rig();
+        let requests = rig.requests();
+        let (woke, wakes) = channel();
+        let asker = std::thread::spawn(move || {
+            let wake = move || woke.send(()).unwrap();
+            ask_within(&requests, "engine.execute", set_tempo(), wake, Duration::from_secs(20), Duration::from_secs(30))
+        });
+        wakes.recv().unwrap();
+        rig.frames(1);
+        let reply = asker.join().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(tempo(&rig), 133.0);
+    }
+
+    #[test]
+    fn a_request_a_frame_took_on_is_waited_for_past_the_limit_for_an_undrawn_window() {
+        let mut rig = rig();
+        let requests = rig.requests();
+        let (woke, wakes) = channel();
+        // `ui.widgets` is taken on by one frame and answered by the next.
+        let asker = std::thread::spawn(move || {
+            let wake = move || woke.send(()).unwrap();
+            ask_within(&requests, "ui.widgets", json!({"prefix": "rack."}), wake, Duration::from_millis(200), Duration::from_secs(30))
+        });
+        wakes.recv().unwrap();
+        rig.frames(1);
+        std::thread::sleep(Duration::from_millis(500));
+        rig.frames(1);
+        let reply = asker.join().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply["result"].as_array().is_some_and(|widgets| !widgets.is_empty()), "{reply}");
     }
 }

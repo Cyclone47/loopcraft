@@ -252,7 +252,8 @@ mod tests {
         s.add_sample("take.wav", AudioBuffer { sample_rate: RATE, channels: vec![sample] });
         let project = s.edit();
         project.tempo = 60.0;
-        let i = project.add_channel(Channel { plugin: Plugin { sample: "take.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() });
+        let i =
+            project.add_channel(Channel { plugin: Plugin { sample: "take.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
         (s, i)
     }
 

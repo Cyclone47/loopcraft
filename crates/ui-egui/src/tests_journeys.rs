@@ -1301,8 +1301,14 @@ fn journey_8_a_hostile_user_breaks_nothing_and_undo_goes_all_the_way_back() {
     ];
     let (mut hit, mut edits) = (0, 0);
     for (name, open, prefixes) in rounds {
-        // The desk as it starts out, then what the round is about.
+        // The desk as it starts out, with nothing holding the keyboard (a text field the last round
+        // left it in would take the keys that open this one), then what the round is about.
         chord(&mut rig, "ctrl+shift", "H");
+        rig.h.ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
+            }
+        });
         for step in open {
             let method = if step.get("id").is_some() { "ui.click" } else { "ui.key" };
             rig.send(method, step);

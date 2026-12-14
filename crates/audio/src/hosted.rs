@@ -6,8 +6,9 @@
 //!
 //! The loaded copies of a project's plugins are its [`Hosts`]: made off the audio thread
 //! ([`Hosts::build`], which keeps the copies an earlier build already loaded) and handed to the
-//! renderer ([`crate::Renderer::set_hosts`]), which only ever tries their locks: a copy that the
-//! interface holds (its editor saving its state, say) sits out that block.
+//! renderer with what they need staged ([`crate::Basis::stage_hosted`], [`crate::Renderer::install`]),
+//! which only ever tries their locks: a copy that the interface holds (its editor saving its
+//! state, say) sits out that block.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -38,11 +39,42 @@ pub enum Touch {
     Bend,
 }
 
+/// Where the song is as a block starts, for a hosted plugin that keeps time with it (a synced
+/// delay or LFO, a ducker, an arpeggiator, a bar display): what VST3 calls the process context and
+/// CLAP the transport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transport {
+    /// Whether the song moves: playing, and past any count-in.
+    pub playing: bool,
+    /// Quarter notes a minute.
+    pub tempo: f64,
+    /// The time signature in force: `beats` beats of the note value `unit` (4, a quarter note).
+    pub beats: u32,
+    pub unit: u32,
+    /// The playhead in quarter notes from the start of the song (of the pattern, one played on its own).
+    pub quarters: f64,
+    /// Where the bar the playhead is in starts, in quarter notes, and its number counted from 0.
+    pub bar_start: f64,
+    pub bar: u32,
+    /// The playhead in seconds from the start, through every tempo change on the way.
+    pub seconds: f64,
+    /// The same in frames at the render's rate: whole frames, moved on by the frames played.
+    pub samples: i64,
+}
+
+impl Default for Transport {
+    /// Standing still at the start, at 120 BPM in 4/4.
+    fn default() -> Self {
+        Transport { playing: false, tempo: 120.0, beats: 4, unit: 4, quarters: 0.0, bar_start: 0.0, bar: 0, seconds: 0.0, samples: 0 }
+    }
+}
+
 /// One loaded copy of an installed plugin, as the render plays it.
 pub trait Plugin: Send {
     /// One block. An instrument plays `notes` into `l` and `r`, which come in as silence; an
-    /// effect works on `l` and `r` in place and is handed no notes.
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]);
+    /// effect works on `l` and `r` in place and is handed no notes. `transport` is where the song
+    /// is at the block's first frame.
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], r: &mut [f32]);
     /// Every note it holds ends at once (the transport stopped).
     fn silence(&mut self) {}
     /// How many frames late what comes out is.
@@ -53,6 +85,12 @@ pub trait Plugin: Send {
     fn save(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// What reads its state as [`Plugin::save`] does without holding the copy's lock: a plugin's
+    /// own state call waits for the main thread, which takes the lock to save the project, so a
+    /// worker that holds it waiting would hold that up. `None`: it is read with the lock held.
+    fn saver(&self) -> Option<Saver> {
+        None
+    }
     /// What the host names this copy by, for the interface to show its editor; 0 for none.
     fn handle(&self) -> u64 {
         0
@@ -60,6 +98,9 @@ pub trait Plugin: Send {
 }
 
 pub type Shared = Arc<Mutex<Box<dyn Plugin>>>;
+
+/// Reads a copy's state off its lock ([`Plugin::saver`]).
+pub type Saver = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 /// What loads installed plugins: the host's.
 pub trait Loader: Send + Sync {
@@ -70,32 +111,17 @@ pub trait Loader: Send + Sync {
 
 static LOADER: OnceLock<Box<dyn Loader>> = OnceLock::new();
 
-/// The copies the real-time render plays, as the session last handed them over ([`set_live`]): a
-/// fresh copy (an offline render's) starts in the state its live copy has now, not in the one the
-/// project kept when it was last saved.
+/// The copies the real-time render plays, as it last took them over ([`set_live`]): a fresh copy
+/// (an offline render's) starts in the state its live copy has now, not in the one the project
+/// kept when it was last saved.
 static LIVE: Mutex<Option<Arc<Hosts>>> = Mutex::new(None);
 
-/// The delay each hosted plugin reported when it was last loaded, by uid: what delay compensation
-/// makes up for on the paths beside it ([`crate::pdc`], which plans off the audio thread and never
-/// holds a copy's lock for it).
-static DELAYS: Mutex<Vec<(u64, usize)>> = Mutex::new(Vec::new());
-
-/// The frames the hosted plugin `uid` delays what passes through it, as it last said.
-pub fn delay(uid: u64) -> usize {
-    DELAYS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
-}
-
-fn note_delay(uid: u64, frames: usize) {
-    let mut delays = DELAYS.lock().unwrap_or_else(PoisonError::into_inner);
-    match delays.iter_mut().find(|(u, _)| *u == uid) {
-        Some(known) => known.1 = frames,
-        None => delays.push((uid, frames)),
-    }
-}
-
-/// Names the copies the real-time render plays ([`LIVE`]).
-pub fn set_live(hosts: &Arc<Hosts>) {
-    *LIVE.lock().unwrap_or_else(PoisonError::into_inner) = Some(hosts.clone());
+/// Names the copies the real-time render plays ([`LIVE`]), as it takes them over
+/// ([`crate::Renderer::install`]): copies loaded and never played (for a device open that was
+/// called off, say) are never named. Answers with those named before, for the caller to drop
+/// after it has let go of the renderer.
+pub fn set_live(hosts: &Arc<Hosts>) -> Option<Arc<Hosts>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner).replace(hosts.clone())
 }
 
 /// Sets what loads installed plugins, once for the process; `false` when one was set before.
@@ -130,6 +156,8 @@ pub struct Hosts {
     live: HashMap<u64, (Identity, Shared)>,
     failed: HashMap<u64, (Identity, String)>,
     rate: f32,
+    /// The frames each loaded copy delays what passes through it, as it said when it was loaded.
+    delays: Vec<(u64, usize)>,
 }
 
 impl Hosts {
@@ -143,6 +171,7 @@ impl Hosts {
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));
+                hosts.delays.push((entry.uid, old.delay(entry.uid)));
                 continue;
             }
             // One that would not load is not tried again until it names another plugin.
@@ -156,11 +185,11 @@ impl Hosts {
                     .as_ref()
                     .and_then(|live| live.live.get(&entry.uid).filter(|(was, _)| *was == identity).map(|(_, shared)| shared.clone()))
             };
-            let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| lock(&shared).save()).unwrap_or_else(|| entry.state_bytes());
+            let state = kept.map(|(_, shared)| shared.clone()).or_else(live).and_then(|shared| state_of(&shared)).unwrap_or_else(|| entry.state_bytes());
             let loaded = LOADER.get().ok_or_else(|| "this build of LoopCraft does not load installed plugins".to_string());
             match loaded.and_then(|loader| loader.load(entry, &state, rate, MAX_BLOCK)) {
                 Ok(plugin) => {
-                    note_delay(entry.uid, plugin.latency().min(MAX_DELAY));
+                    hosts.delays.push((entry.uid, plugin.latency().min(MAX_DELAY)));
                     hosts.live.insert(entry.uid, (identity, Arc::new(Mutex::new(plugin)))).map(drop)
                 }
                 Err(reason) => hosts.failed.insert(entry.uid, (identity, reason)).map(drop),
@@ -177,6 +206,18 @@ impl Hosts {
             self.live.get(&entry.uid).map(|(was, _)| was).or_else(|| self.failed.get(&entry.uid).map(|(was, _)| was)) == Some(&identity)
         };
         self.rate == rate && project.hosted().all(tried) && project.hosted().count() == self.live.len() + self.failed.len()
+    }
+
+    /// The sample rate the copies were loaded at.
+    pub fn rate(&self) -> f32 {
+        self.rate
+    }
+
+    /// The frames the copy of the hosted plugin `uid` delays what passes through it, as it said
+    /// when it was loaded (0 for none): what delay compensation makes up for on the paths beside
+    /// it ([`crate::pdc`], which plans with the copies it plans for, and never holds a copy's lock).
+    pub fn delay(&self, uid: u64) -> usize {
+        self.delays.iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
     }
 
     /// The loaded copy of the hosted plugin `uid`.
@@ -209,4 +250,13 @@ impl Hosts {
 
 fn lock(shared: &Shared) -> std::sync::MutexGuard<'_, Box<dyn Plugin>> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The state of `shared` as it saves it, read off its lock where it can be ([`Plugin::saver`]).
+fn state_of(shared: &Shared) -> Option<Vec<u8>> {
+    let saver = lock(shared).saver();
+    match saver {
+        Some(read) => read(),
+        None => lock(shared).save(),
+    }
 }

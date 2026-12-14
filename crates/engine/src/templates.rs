@@ -112,7 +112,7 @@ fn drum_machine_bass() -> Project {
     let mut p = base();
     let drums = p.add_channel(channel("Drums", RED, PluginKind::DrumMachine, 1, 0.7, &[]));
     let bass = p.add_channel(channel("Bass", BLUE, PluginKind::BassLine, 2, 0.6, &[]));
-    let id = |p: &Project, at: usize| p.channels.get(at).map_or(0, |c| c.id);
+    let id = |p: &Project, at: Option<usize>| at.and_then(|at| p.channels.get(at)).map_or(0, |c| c.id);
     let notes = vec![(id(&p, drums), four_on_the_floor()), (id(&p, bass), [2, 6, 10, 14].map(|s| note(s, 2, 36, 0.75)).to_vec())];
     p.patterns = vec![pattern("Pattern 1", RED, notes)];
     strip(&mut p, 1, "Drums", RED, Vec::new(), &[]);
@@ -133,7 +133,7 @@ fn four_track_beat() -> Project {
     p.patterns.clear();
     for (insert, (name, color, kind)) in (1..).zip(parts) {
         let at = p.add_channel(channel(name, color, kind, insert, 0.6, &[]));
-        let id = p.channels.get(at).map_or(0, |c| c.id);
+        let id = at.and_then(|at| p.channels.get(at)).map_or(0, |c| c.id);
         // The drums come with a bar to start from; the rest is yours.
         p.patterns.push(pattern(name, color, if insert == 1 { vec![(id, four_on_the_floor())] } else { Vec::new() }));
         strip(&mut p, insert, name, color, Vec::new(), &[]);

@@ -467,6 +467,11 @@ pub const FACTORY: &[Preset] = &[
     preset(K::PeakController, "Pump", &[("attack", 1.0), ("release", 300.0), ("base", 0.8), ("amount", -1.0)]),
     preset(K::PeakController, "Silent Key", &[("attack", 1.0), ("release", 200.0), ("base", 0.8), ("amount", -1.0), ("mute", 1.0)]),
     preset(K::PeakController, "Open Up", &[("attack", 10.0), ("release", 250.0), ("base", 0.2), ("amount", 0.8)]),
+    // The Envelope Controller: set by the numbers, not yet by ear.
+    preset(K::EnvelopeController, "Filter Pluck", &[("attack", 2.0), ("decay", 180.0), ("sustain", 0.0), ("release", 120.0), ("base", 0.2), ("amount", 0.7)]),
+    preset(K::EnvelopeController, "Chord Swell", &[("attack", 800.0), ("decay", 400.0), ("sustain", 1.0), ("release", 600.0), ("base", 0.0), ("amount", 1.0)]),
+    preset(K::EnvelopeController, "Note Duck", &[("attack", 5.0), ("decay", 250.0), ("sustain", 0.0), ("release", 100.0), ("base", 0.8), ("amount", -0.8)]),
+    preset(K::EnvelopeController, "Gate", &[("attack", 1.0), ("decay", 1.0), ("sustain", 1.0), ("release", 20.0), ("base", 0.0), ("amount", 1.0)]),
     // The sampler's shaping, for whatever sample is loaded: set by the numbers, not yet by ear.
     preset(K::Sampler, "Tight One-Shot", &[("one_shot", 1.0), ("declick", 2.0), ("interpolation", 1.0)]),
     preset(

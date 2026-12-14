@@ -8,7 +8,7 @@ pub(super) fn song(sample: Vec<f32>, audio: AudioProps) -> (Arc<Project>, Arc<Sa
     let mut p = Project { tempo: 60.0, ..Project::default() };
     let mut plugin = Plugin::new(PluginKind::Sampler);
     plugin.sample = "take".into();
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     let source = ClipSource::Audio { channel: p.channels[ch].id };
     p.clips.push(Clip { track: 0, start: 0, len: PPQ * 4, offset: 0, source, muted: false, group: 0, audio });
     let mut bank = SampleBank::new();

@@ -10,7 +10,7 @@ const SR: u32 = 24000;
 fn sweep(from: f32, to: f32) -> Arc<Project> {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     p.patterns[0].notes.clear();
-    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() }).unwrap();
     let id = p.channels[ch].id;
     p.patterns[0].notes.insert(id, vec![Note { key: 48, start: 0, len: 384, ..Note::default() }]);
     let target = Target::ChannelParam { channel: id, param: osc3::CUTOFF };
@@ -64,7 +64,7 @@ fn following_allocates_nothing_and_steps_no_further_than_a_block() {
 #[test]
 fn a_knob_turned_by_hand_moves_a_note_that_is_held() {
     let mut p = Project::default();
-    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::Fm), ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::Fm), ..Channel::default() }).unwrap();
     let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), SR as f32);
     r.note_on(ch, 60, 1.0);
     let heard = |r: &mut Renderer| {

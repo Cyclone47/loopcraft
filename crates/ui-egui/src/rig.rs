@@ -79,8 +79,13 @@ impl Rig {
     /// Sends a control request; its reply comes once frames have run.
     pub fn post(&self, method: &str, params: Value) -> std::sync::mpsc::Receiver<Value> {
         let (reply, replies) = channel();
-        self.tx.send(ControlRequest { method: method.into(), params, reply }).unwrap();
+        self.tx.send(ControlRequest::new(method, params, reply)).unwrap();
         replies
+    }
+
+    /// The control channel, for a requester on another thread (as the desktop app's are).
+    pub fn requests(&self) -> Sender<ControlRequest> {
+        self.tx.clone()
     }
 
     /// A control request, then the frames its pointer events take to play back. The reply, whole.

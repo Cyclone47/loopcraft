@@ -15,6 +15,7 @@ pub mod clap;
 mod editor;
 pub mod guard;
 pub mod main_thread;
+pub mod open_files;
 pub mod scan;
 pub mod vst3;
 

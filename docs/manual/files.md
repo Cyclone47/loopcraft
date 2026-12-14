@@ -126,15 +126,18 @@ click on a MIDI file in the browser shows the same line in the hint bar.)
 | Import as | New project, Add to project, Into pattern | A new project replaces the open one (it asks first when there is unsaved work) and opens in song mode. Add to project keeps everything and adds channels, patterns and clips. Into pattern adds only notes: to the selected channel, in the selected pattern. The dialog opens on New project when the open project has no notes and no clips |
 | Channels | Auto, By track, By channel, Merged | What becomes a channel: each track of the file, each MIDI channel, or all of it as one. Auto goes by track, and by channel for a file that is a single track (format 0) |
 | Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way clips are laid on a free playlist track so that the song plays as the file does |
-| Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does |
+| Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
-| Take | All parts, or one of them | Into pattern only, for a file of several tracks or channels: click to go round them |
+| Take | All parts, or one of them | Into pattern only, for a file of more than one import part (tracks or channels, as Channels splits it): click to go round them |
 
 From the browser a MIDI file can also be dragged: onto the **channel rack** or the **playlist** it
 is added to the project at once (on the playlist its clips start on the track and at the bar under
 the pointer), and the project keeps its tempo; onto the **piano roll** its notes go into the pattern
-shown, for the channel shown. A file of several tracks dragged onto the piano roll opens the dialog
-set to Into pattern, to choose one or all.
+shown, for the channel shown, the file's start on the snap line at or before the pointer. A file
+that splits into more than one import part (by default one part per MIDI channel for a format 0
+file, one per track for the other formats) opens the dialog set to Into pattern and to that place,
+to choose one or all. While it is open it keeps to the pattern and the channel it was dropped on,
+wherever they are moved in their lists; deleting either of them, an undo or a redo closes the dialog.
 
 What becomes of what is in a MIDI file:
 
@@ -144,11 +147,13 @@ What becomes of what is in a MIDI file:
 | MIDI channel 10 (drums) | A Drum Machine, each General MIDI percussion key on its nearest piece (kick, snare, hats, clap, toms, rimshot, cowbell, cymbal). Sounds it has nothing like are dropped and counted |
 | Notes | Notes, with their velocity and length. Any ticks per beat is brought to LoopCraft's 96: notes that started together still do, notes that touched still touch, and none is left without length. Same-key notes that overlap are told apart oldest first |
 | Sustain pedal (controller 64) | The notes held under it are lengthened until it comes up (a key struck again under the pedal ends the note ringing on it). Not for drums |
-| First volume and pan (controllers 7, 10) | The channel's level and pan |
-| Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps |
+| Volume (controller 7) and expression (11) | The channel's level is the volume set up to the first note (else the default) times the expression. When either changes later, a "*channel* volume" automation clip of steps follows it. Expression starts fully open and changes only where the file changes it |
+| Pan (controller 10) | The channel's pan is the value set up to the first note (else the centre), and later changes become a "*channel* pan" automation clip of steps |
+| Modulation (controller 1) | An automation clip of steps on the parameter the wheel plainly moves: the Wavetable's LFO depth or the String Ensemble's vibrato depth. It starts at rest. Other instruments have no target, so it is dropped and counted |
+| Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps. With none, a new project is at 120 BPM and a project the file is added to keeps its tempo |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
 | Markers and cue points | Playlist markers |
-| Pitch bend, modulation (1), expression (11), other controllers, channel pressure, later volume, pan and program changes | Dropped, and counted in the report |
+| Pitch bend, other controllers, channel pressure, later program changes | Dropped, and counted in the report |
 | Lyrics, polyphonic aftertouch, system exclusive data, key signatures | Left out |
 
 A file that is cut short, has wrong lengths in it or garbage after its end gives what could be read
@@ -261,7 +266,34 @@ longer have any.
 - A MIDI export uses only the range (full song or pattern); the audio options do not apply to it.
   Writing what is heard (`expand`) and one track for all are options of the command, not of the dialog.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. Pitch bend and controller curves are not imported.
+  exports, not on files from other programs. Pitch bend is not imported.
+- Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
+  notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
+  another track that plays it too). What a track sets up to the MIDI channel's first note (on any
+  track) is its own setting: a channel of the project starts at its track's own settings (at the MIDI channel's,
+  for one its track does not set), so tracks that share a MIDI channel keep their own. Every change
+  after that, on any track, moves every channel that plays the MIDI channel. When every such track
+  sets a controller itself, other tracks' settings of it are counted as dropped. (In a format 2 file each track is a
+  sequence of its own, so a track's controllers only go to its own notes.) A channel made of several MIDI
+  channels (one track of several, or Merged) follows the controllers of the one that plays most of
+  its notes, even when that one has none; the others' are counted as dropped.
+- **Into pattern** brings in notes only: every volume, pan, expression and modulation change of the
+  part, its first settings included, is counted as dropped, once however many parts it goes to.
+- A controller curve goes on a playlist track that is neither locked nor muted (automation on a
+  muted track does not play) and has no other clip where the curve's clip goes, so every curve
+  can be seen and picked on its own. When there is no such track, one is added at the end; only
+  with the playlist full is the curve dropped and counted. Its clip is as long
+  as the imported patterns' clips, and runs on past them only to the bar of a change that comes
+  after them.
+- A change that leaves the level where it was makes no point: a controller sent again at the value
+  it already has, or the expression moving while the volume is down. When a
+  curve still changes more often than a clip holds, every so many changes are kept, and the last,
+  and a warning says so.
+- When a merged channel holds more notes than one import brings in, the MIDI channel whose
+  controllers it follows is chosen by the notes that were brought in.
+- After an import that left something of the file out or has warnings, the hint bar says so (each
+  count of what was dropped, then the warnings) until the next command; the command's answer has
+  the same.
 - A SoundFont for a MIDI import is an option of the command, not of the dialog. A MIDI file dropped
   on the window from the file manager opens the dialog wherever it is dropped; only a drag out of
   the browser lands on the panel under the pointer.

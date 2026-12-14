@@ -12,7 +12,7 @@ use loopcraft_dsp::{db_to_gain, gain_to_db};
 use loopcraft_project::{Channel, Plugin, PluginKind, ROOT_KEY, drum_pads as dp, sampler};
 use serde_json::{Map, Value, json};
 
-use crate::commands::{Command, channel_mut, cmd, flag, index, missing, num, path_of, remove_channels};
+use crate::commands::{Command, channel_mut, cmd, flag, index, missing, num, path_of, rack_full, remove_channels, room_in_rack};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -206,9 +206,11 @@ fn to_channels(s: &mut Session, p: &Value) -> Result<Value> {
     if loaded.is_empty() {
         return Err(Error::BadParam(format!("no pad of channel '{}' has a file", ch.name)));
     }
+    room_in_rack(s, loaded.len())?;
     let project = s.edit();
     for (n, pad) in loaded.iter().enumerate() {
-        let at = project.add_channel(channel_of(&ch, *pad));
+        // (The room for all of them was asked for above.)
+        let at = project.add_channel(channel_of(&ch, *pad)).ok_or_else(rack_full)?;
         let id = project.channels.get(at).map_or(0, |c| c.id);
         for pattern in &mut project.patterns {
             let Some(notes) = pattern.notes.get_mut(&ch.id) else { continue };
@@ -273,8 +275,10 @@ fn from_channels(s: &mut Session, p: &Value) -> Result<Value> {
         settings: Default::default(),
         ..first.clone()
     };
+    // The kit is added before its channels go.
+    room_in_rack(s, 1)?;
     let project = s.edit();
-    let end = project.add_channel(made);
+    let end = project.add_channel(made).ok_or_else(rack_full)?;
     let id = project.channels.get(end).map_or(0, |c| c.id);
     for pattern in &mut project.patterns {
         let hits: Vec<_> = sources

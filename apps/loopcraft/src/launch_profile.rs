@@ -21,6 +21,29 @@ pub fn prepare_launch(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStri
     craft_nightly::prepare_launch(flavor, &spec, args, &StartupOptions::default())
 }
 
+/// Whether a person started this process, so a refused launch may stop to show them why. The app
+/// starts itself with `--scan-plugin <file>` to look inside one plugin, and a script asking for
+/// `--help` or `--version` reads the console: neither run waits for anybody to close a box.
+pub fn is_interactive(args: &[OsString]) -> bool {
+    !args.iter().any(|arg| ["--scan-plugin", "--help", "-h", "--version", "-V"].iter().any(|flag| arg == flag))
+}
+
+/// What the person who launched the app is told when [`prepare_launch`] refuses to start: the
+/// release build has no console, so this goes in a message box rather than only to stderr.
+pub fn failure_message(error: &ProfileError) -> String {
+    let advice = match error {
+        ProfileError::PortableModeUnsupported { marker, path } => {
+            let folder = path.parent().unwrap_or(path);
+            format!(
+                "Nightly builds keep their settings in a profile of their own and cannot run in portable mode. Delete {marker} from {} and start LoopCraft Nightly again.",
+                folder.display()
+            )
+        }
+        _ => "LoopCraft could not prepare its profile and has not started.".to_owned(),
+    };
+    format!("{advice}\n\nDetails: {error}")
+}
+
 #[cfg(test)]
 pub fn parse_startup(flavor: BuildFlavor, args: impl IntoIterator<Item = OsString>) -> Result<Launch, ProfileError> {
     let spec = crate::profile_root::spec();
@@ -29,7 +52,7 @@ pub fn parse_startup(flavor: BuildFlavor, args: impl IntoIterator<Item = OsStrin
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlavor, Profile, current, parse_startup};
+    use super::{BuildFlavor, Profile, ProfileError, current, failure_message, is_interactive, parse_startup};
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
 
@@ -68,6 +91,40 @@ mod tests {
         assert_eq!(launch.profile, Profile::NightlyV1(PathBuf::from(absolute())));
         assert_eq!(launch.passthrough_args, args(&["--profile-root", "beat with spaces.loopproj"]));
         assert!(launch.has_launcher_separator());
+    }
+
+    #[test]
+    fn a_refused_launch_says_why_and_what_to_do() {
+        let folder = PathBuf::from(if cfg!(windows) { r"C:\Apps\LoopCraft" } else { "/apps/loopcraft" });
+        let portable = ProfileError::PortableModeUnsupported { marker: "portable.txt", path: folder.join("portable.txt") };
+        let message = failure_message(&portable);
+        assert!(message.contains("cannot run in portable mode"), "{message}");
+        assert!(message.contains(&format!("Delete portable.txt from {}", folder.display())), "{message}");
+        assert!(message.ends_with(&portable.to_string()), "{message}");
+
+        let other = ProfileError::NightlyFlagsInStableBuild;
+        let message = failure_message(&other);
+        assert!(message.contains("has not started"), "{message}");
+        assert!(message.ends_with(&other.to_string()), "{message}");
+    }
+
+    #[test]
+    fn command_line_queries_are_refused_without_a_message_box() {
+        for flag in ["--help", "-h", "--version", "-V"] {
+            assert!(!is_interactive(&args(&[flag])), "{flag}");
+            assert!(!is_interactive(&args(&["beat.loopproj", flag])), "{flag}");
+            assert!(!is_interactive(&craft_nightly::launch_arguments(Path::new(absolute()), &args(&[flag]))), "{flag}");
+        }
+    }
+
+    #[test]
+    fn only_a_plugin_scan_is_refused_without_a_message_box() {
+        assert!(is_interactive(&args(&[])));
+        assert!(is_interactive(&args(&["beat.loopproj"])));
+        assert!(is_interactive(&args(&["--demo", "--control", "9878"])));
+        assert!(!is_interactive(&args(&["--scan-plugin", r"C:\Plugins\Synth.clap"])));
+        let launched = craft_nightly::launch_arguments(Path::new(absolute()), &args(&["--scan-plugin", "synth.vst3"]));
+        assert!(!is_interactive(&launched));
     }
 
     #[test]

@@ -34,8 +34,12 @@ fn a_path_that_is_no_file_is_an_error_not_a_read_without_end() {
 fn a_command_that_fails_leaves_the_selection_with_the_project() {
     let mut s = session();
     let (channels, selected) = (s.project.channels.len(), (s.pattern, s.channel, s.insert));
+    // Its own copy of the MIDI file: the random runs beside this one may write over the shared seed files.
+    let song = root().join("regression-song.mid");
+    let bytes = seeds().into_iter().find(|(name, _)| *name == "song.mid").map(|(_, bytes)| bytes).unwrap();
+    std::fs::write(&song, bytes).unwrap();
     // It adds a channel for the take and selects it, then finds the file is no audio.
-    assert!(s.execute("record.import", &json!({"path": root().join("seeds/song.mid").to_string_lossy()})).is_err());
+    assert!(s.execute("record.import", &json!({"path": song.to_string_lossy()})).is_err());
     assert_eq!((s.project.channels.len(), (s.pattern, s.channel, s.insert)), (channels, selected));
     sound(&s).unwrap();
 }

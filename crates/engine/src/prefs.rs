@@ -15,7 +15,7 @@ use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::Switches;
 use crate::recopts::RecordOptions;
 use crate::scope::Scoped;
-use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, views, workspace};
+use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(json!(s.prefs()))),
@@ -29,8 +29,8 @@ pub const COMMANDS: &[Command] = &[
          input_channel (the first input channel recorded, counted from 0), input_stereo (it and the next one, as a stereo pair), \
          mono_files (one channel is kept as a mono file), record_offset_ms (-500–500: takes are moved this much earlier on top of the reported latency), \
          monitor_track (the mixer track Options > Monitor input plays through; 0 = master), \
-         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5), autosave_secs (5–3600), default_tempo (10–522), \
-         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling)",
+         buffer_size (frames, 0 = device default), sample_rate (Hz, 0 = device default), ui_scale (0.5–2.5; null = the system's text scale), autosave_secs (5–3600), default_tempo (10–522), \
+         midi_inputs (names of the MIDI input ports to listen to), midi_velocity (see options.velocity), midi_output_port ('' = none), midi_remote, midi_output, midi_sync, midi_clock_in, midi_timecode, timecode_fps (24|25|30), shortcuts, script_shortcuts (see options.shortcut), hidden_toolbars (see view.toolbars), \n         backups_keep (0–100), backup_folder ('' = in the user data folder), favorite_plugins, hidden_plugins (plugin ids), plugin_folders (folders looked through for installed plugins), favorite_installed, hidden_installed (keys of installed plugins: see plugin.installed), \n         background (shade|solid|grid), background_tone (desk|panel|well|deep|accent|mint), groups, \n         recent_projects (paths, newest first: see file.recent), reopen_last (open the newest of them on start), \n         show_welcome (the welcome window on start, when no project opens), \n         always_piano_roll (a double-click on a pattern opens the piano roll even when the pattern is only steps), \n         high_contrast, reduce_motion (Settings > General: stronger lettering and outlines; no fades, easing or smooth scrolling; null = as the system's own setting says)",
         set,
     ),
     no_history(cmd(
@@ -48,11 +48,12 @@ pub const COMMANDS: &[Command] = &[
         "Change a keyboard shortcut",
         "",
         "",
-        "command (its id), shortcut? (like Ctrl+Shift+K, keys by their egui names; '' = none; left out = the command's own)",
+        "command (its id) | script (one of yours, by name: see script.list), shortcut? (like Ctrl+Shift+K, keys by their egui names; '' = none; \
+         left out = the command's own, and none for a script). A combination another command or script had is taken from it: unbound and unbound_scripts name them",
         shortcut,
     ),
     cmd("options.resetShortcuts", "Reset keyboard shortcuts", "", "", "", |s, _| {
-        let prefs = Prefs { shortcuts: BTreeMap::new(), ..s.prefs() };
+        let prefs = Prefs { shortcuts: BTreeMap::new(), script_shortcuts: BTreeMap::new(), ..s.prefs() };
         commit(s, prefs)
     }),
     cmd(
@@ -82,8 +83,12 @@ pub const COMMANDS: &[Command] = &[
 
 /// What the preferences file says of its own shape. Before 2 there was another default theme:
 /// a file from then starts on Charcoal once; before 3 the desk was laid out as windows by
-/// default: a file from then starts tiled once. After that the user's choice holds again.
-pub const PREFS_VERSION: u32 = 3;
+/// default: a file from then starts tiled once. Before 4 interface scale, high contrast and reduce
+/// motion could not follow the system, and every file written named them: one from then that has
+/// them as they came (100%, off, off) follows the system for each, since nothing in it tells a
+/// value chosen from one left alone; one set otherwise holds. After that the user's choice holds
+/// again.
+pub const PREFS_VERSION: u32 = 4;
 
 /// A page of the settings window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +157,8 @@ pub struct Prefs {
     pub record_offset_ms: f64,
     /// The mixer track the monitored input plays through; 0 is the master.
     pub monitor_track: u32,
-    pub ui_scale: f64,
+    /// The size of everything on screen; `None` follows the system's text scale.
+    pub ui_scale: Option<f64>,
     /// Seconds between recovery copies of unsaved work.
     pub autosave_secs: u32,
     /// Tempo of new projects.
@@ -168,6 +174,9 @@ pub struct Prefs {
     pub controllers: Switches,
     /// Keyboard shortcuts that differ from the commands' own: command id to shortcut; empty is none.
     pub shortcuts: BTreeMap<String, String>,
+    /// Keyboard shortcuts of the user's scripts (Tools ▸ Scripts): script name to shortcut. A
+    /// script has none of its own, so only the bound ones are kept.
+    pub script_shortcuts: BTreeMap<String, String>,
     /// The toolbar groups that are not shown, by id (see [`views::TOOLBARS`]).
     pub hidden_toolbars: BTreeSet<String>,
     /// Backups, the plugins on offer, the desk and clip groups.
@@ -179,10 +188,14 @@ pub struct Prefs {
     pub reopen_last: bool,
     /// The welcome window shows when LoopCraft starts on no project.
     pub show_welcome: bool,
-    /// Lettering and the outlines of controls stand out more from what they are on.
-    pub high_contrast: bool,
-    /// Nothing fades, eases or scrolls smoothly.
-    pub reduce_motion: bool,
+    /// A double-click on a pattern opens it in the piano roll even when it is only steps, which
+    /// otherwise open in the channel rack.
+    pub always_piano_roll: bool,
+    /// Lettering and the outlines of controls stand out more from what they are on; `None`
+    /// follows the system's high-contrast setting.
+    pub high_contrast: Option<bool>,
+    /// Nothing fades, eases or scrolls smoothly; `None` follows the system's reduced-motion setting.
+    pub reduce_motion: Option<bool>,
 }
 
 impl Default for Prefs {
@@ -204,7 +217,7 @@ impl Default for Prefs {
             mono_files: true,
             record_offset_ms: 0.0,
             monitor_track: 0,
-            ui_scale: 1.0,
+            ui_scale: None,
             autosave_secs: 15,
             default_tempo: f64::from(Project::default().tempo),
             midi_inputs: BTreeSet::new(),
@@ -212,13 +225,15 @@ impl Default for Prefs {
             midi_output_port: String::new(),
             controllers: Switches::default(),
             shortcuts: BTreeMap::new(),
+            script_shortcuts: BTreeMap::new(),
             hidden_toolbars: BTreeSet::new(),
             workspace: workspace::Options::default(),
             recent_projects: Vec::new(),
             reopen_last: false,
             show_welcome: true,
-            high_contrast: false,
-            reduce_motion: false,
+            always_piano_roll: false,
+            high_contrast: None,
+            reduce_motion: None,
         }
     }
 }
@@ -306,11 +321,197 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, prefs.clamped())
 }
 
-/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`), or `None` when it is not modifiers and
-/// a key. Whether the key exists is the frontend's to say: the engine knows no keyboards.
+/// The keys a shortcut can end in, each by its one name: the names the desktop frontend gives its
+/// keys (its tests hold this list to that keyboard's). A key the frontend knows by more than one
+/// name (`S`, `s`, `KeyS`) is taken by this one alone, so two shortcuts are the same keys exactly
+/// when they are spelled the same, and a conflict is found by comparing spellings.
+pub const KEYS: &[&str] = &[
+    "Down",
+    "Left",
+    "Right",
+    "Up",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "Enter",
+    "Insert",
+    "Delete",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Copy",
+    "Cut",
+    "Paste",
+    "Space",
+    "Colon",
+    "Comma",
+    "Minus",
+    "Period",
+    "Plus",
+    "Equals",
+    "Semicolon",
+    "OpenBracket",
+    "CloseBracket",
+    "OpenCurlyBracket",
+    "CloseCurlyBracket",
+    "Backtick",
+    "Backslash",
+    "Slash",
+    "Pipe",
+    "Questionmark",
+    "Exclamationmark",
+    "Quote",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F14",
+    "F15",
+    "F16",
+    "F17",
+    "F18",
+    "F19",
+    "F20",
+    "F21",
+    "F22",
+    "F23",
+    "F24",
+    "F25",
+    "F26",
+    "F27",
+    "F28",
+    "F29",
+    "F30",
+    "F31",
+    "F32",
+    "F33",
+    "F34",
+    "F35",
+    "BrowserBack",
+    "ShiftLeft",
+    "ShiftRight",
+    "ControlLeft",
+    "ControlRight",
+    "AltLeft",
+    "AltRight",
+    "SuperLeft",
+    "SuperRight",
+    "IntlBackslash",
+];
+
+/// The other names the frontend knows keys by (beside a letter in lower case, `KeyA`, `Digit0`
+/// and `Numpad0`; see [`key_named`]), each with the one name in [`KEYS`] it stands for. Shortcuts
+/// saved by earlier versions may use them: they are read as that key.
+pub const KEY_ALIASES: &[(&str, &str)] = &[
+    ("Esc", "Escape"),
+    ("Return", "Enter"),
+    ("Backquote", "Backtick"),
+    ("Grave", "Backtick"),
+    ("BracketLeft", "OpenBracket"),
+    ("BracketRight", "CloseBracket"),
+    ("Equal", "Equals"),
+    ("ArrowDown", "Down"),
+    ("ArrowUp", "Up"),
+    ("ArrowLeft", "Left"),
+    ("ArrowRight", "Right"),
+    ("NumpadAdd", "Plus"),
+    ("NumpadSubtract", "Minus"),
+    ("NumpadEnter", "Enter"),
+    ("NumpadDecimal", "Period"),
+    ("NumpadDivide", "Slash"),
+    ("NumpadEqual", "Equals"),
+    ("NumpadComma", "Comma"),
+    ("OSLeft", "SuperLeft"),
+    ("OSRight", "SuperRight"),
+    ("MetaLeft", "SuperLeft"),
+    ("MetaRight", "SuperRight"),
+    ("Help", "Insert"),
+];
+
+/// The one name in [`KEYS`] of the key `name` names (by that name or another), if any.
+pub fn key_named(name: &str) -> Option<&'static str> {
+    let one = |name: &str| KEYS.iter().copied().find(|key| *key == name);
+    if let Some(key) = one(name) {
+        return Some(key);
+    }
+    if let Some(&(_, key)) = KEY_ALIASES.iter().find(|(alias, _)| *alias == name) {
+        return Some(key);
+    }
+    let letter = name.strip_prefix("Key").unwrap_or(name);
+    let digit = name.strip_prefix("Digit").or_else(|| name.strip_prefix("Numpad"));
+    match (letter.as_bytes(), digit.map(str::as_bytes)) {
+        ([c], _) if c.is_ascii_alphabetic() && (letter.len() < name.len()) == c.is_ascii_uppercase() => one(&letter.to_ascii_uppercase()),
+        (_, Some([c])) if c.is_ascii_digit() => one(digit.unwrap_or_default()),
+        _ => None,
+    }
+}
+
+/// Whether `keys` (spelled as [`spelled`] spells them) is a combination the desktop's window
+/// system turns into copy, cut or paste before any shortcut sees it as keys: Ctrl with C, X or V
+/// (whatever else is held), Ctrl or Shift with Insert, Shift with Delete, and the Copy, Cut and
+/// Paste keys. The commands that are bound to them by default (Edit ▸ Copy, Cut, Paste) are the
+/// clipboard's own; a script given one would never run from the keyboard, so none is. (Held to
+/// on every system, so that the preferences mean the same wherever they are taken.)
+pub fn clipboard(keys: &str) -> bool {
+    let mut held: Vec<&str> = keys.split('+').collect();
+    let key = held.pop().unwrap_or_default();
+    let has = |modifier: &str| held.contains(&modifier);
+    matches!(key, "Copy" | "Cut" | "Paste")
+        || (has("Ctrl") && matches!(key, "C" | "X" | "V" | "Insert"))
+        || (has("Shift") && matches!(key, "Insert" | "Delete"))
+}
+
+/// `shortcut` in its one spelling (`Ctrl+Shift+Alt+Key`, the key by its name in [`KEYS`]), or
+/// `None` when it is not modifiers and a key.
 fn spelled(shortcut: &str) -> Option<String> {
     let mut held: Vec<&str> = shortcut.split('+').collect();
-    let key = held.pop().filter(|k| !k.is_empty() && k.len() <= 16 && k.chars().all(|c| c.is_ascii_alphanumeric()) && !MODIFIERS.contains(k))?;
+    let key = held.pop().and_then(key_named)?;
     held.iter().all(|m| MODIFIERS.contains(m)).then(|| MODIFIERS.into_iter().filter(|m| held.contains(m)).chain([key]).collect::<Vec<_>>().join("+"))
 }
 
@@ -328,15 +529,21 @@ impl Prefs {
         if self.version < 2 {
             self.theme = Theme::Charcoal;
         }
-        if self.version < PREFS_VERSION {
-            (self.version, self.layout) = (PREFS_VERSION, views::Layout::Tiled);
+        if self.version < 3 {
+            self.layout = views::Layout::Tiled;
         }
+        if self.version < 4 {
+            self.ui_scale = self.ui_scale.filter(|scale| *scale != 1.0);
+            self.high_contrast = self.high_contrast.filter(|on| *on);
+            self.reduce_motion = self.reduce_motion.filter(|on| *on);
+        }
+        self.version = self.version.max(PREFS_VERSION);
         self.buffer_size = or_default(self.buffer_size, 16, 8192);
         self.sample_rate = or_default(self.sample_rate, 8000, 192_000);
         self.input_channel = self.input_channel.min(MAX_INPUT_CHANNEL);
         self.record_offset_ms = finite(self.record_offset_ms, 0.0, -MAX_OFFSET_MS, MAX_OFFSET_MS);
         self.monitor_track = self.monitor_track.min(loopcraft_project::MAX_INSERTS as u32);
-        self.ui_scale = finite(self.ui_scale, defaults.ui_scale, 0.5, 2.5);
+        self.ui_scale = self.ui_scale.filter(|scale| scale.is_finite()).map(|scale| scale.clamp(0.5, 2.5));
         self.autosave_secs = self.autosave_secs.clamp(5, 3600);
         self.default_tempo = finite(self.default_tempo, defaults.default_tempo, 10.0, 522.0);
         self.controllers.timecode_fps = loopcraft_midi::sync::Rate::of(self.controllers.timecode_fps).fps();
@@ -358,6 +565,22 @@ impl Prefs {
             .into_iter()
             .filter_map(|(id, keys)| Some((own_shortcut(&id).map(|_| id)?, if keys.is_empty() { keys } else { spelled(&keys)? })))
             .collect();
+        // And of the scripts, all but the ones known to be gone (a folder that cannot be read just
+        // now loses nothing), each bound to a well-formed shortcut that nothing else has: a command
+        // keeps its combination, and of two scripts the first by name does (`options.shortcut`
+        // moves a combination; a file or `options.set` cannot share one).
+        if !self.script_shortcuts.is_empty() {
+            let mut taken: BTreeSet<String> =
+                ALL.iter().filter(|c| !gridkeys::on_grid(c.id)).map(|c| self.shortcut_of(c.id).to_string()).filter(|keys| !keys.is_empty()).collect();
+            let all = crate::scripts::scan();
+            self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
+                .into_iter()
+                .filter_map(|(name, keys)| {
+                    Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, spelled(&keys).filter(|keys| !clipboard(keys))?))
+                })
+                .filter(|(_, keys)| taken.insert(keys.clone()))
+                .collect();
+        }
         self.hidden_toolbars.retain(|id| views::TOOLBARS.iter().any(|group| group.0 == id));
         self.workspace = self.workspace.clamped();
         // Each project once, where it was first named.
@@ -370,6 +593,11 @@ impl Prefs {
     /// The shortcut of the command `id`: the user's, else the command's own. Empty is none.
     pub fn shortcut_of(&self, id: &str) -> &str {
         self.shortcuts.get(id).map(String::as_str).or_else(|| own_shortcut(id)).unwrap_or_default()
+    }
+
+    /// The shortcut of the user's script `name`. Empty is none.
+    pub fn script_shortcut(&self, name: &str) -> &str {
+        self.script_shortcuts.get(name).map(String::as_str).unwrap_or_default()
     }
 }
 
@@ -395,7 +623,14 @@ pub fn revision() -> u64 {
 pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
-            file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default().clamped()
+            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
+            let prefs = read.clone().clamped();
+            // A script's shortcut that was dropped stays dropped: a script made again under its
+            // name later does not get it back. (Unwritable, it is dropped again on the next read.)
+            if prefs.script_shortcuts != read.script_shortcuts {
+                let _ = save(&prefs);
+            }
+            prefs
         }))
     })
 }
@@ -409,6 +644,23 @@ pub fn stored() -> Prefs {
 /// the menus both ask here, so what a menu shows is what the keyboard does.
 pub fn shortcut_of(id: &str) -> String {
     with(|prefs| prefs.shortcut_of(id).to_string())
+}
+
+/// The shortcuts of the user's scripts, by script name: what the key dispatcher runs them by, and
+/// what Tools ▸ Scripts shows.
+pub fn script_shortcuts() -> BTreeMap<String, String> {
+    with(|prefs| prefs.script_shortcuts.clone())
+}
+
+/// The shortcut of the user's script `name`; empty is none.
+pub fn script_shortcut(name: &str) -> String {
+    with(|prefs| prefs.script_shortcut(name).to_string())
+}
+
+/// Forgets the preferences as last read: the next ask reads them from the data folder again, as a
+/// new start of the app would.
+pub fn reload() {
+    store(None);
 }
 
 /// Whether the toolbar shows the group `id` (View ▸ Toolbars).
@@ -458,6 +710,11 @@ pub fn recent_projects() -> Vec<String> {
 /// who asked for that (Settings ▸ General) and still has the file.
 pub fn reopen() -> Option<String> {
     with(|prefs| prefs.recent_projects.first().filter(|path| prefs.reopen_last && std::path::Path::new(path).is_file()).cloned())
+}
+
+/// Whether a double-click on a pattern always opens the piano roll, steps or not (Settings ▸ General).
+pub fn always_piano_roll() -> bool {
+    with(|prefs| prefs.always_piano_roll)
 }
 
 /// Whether the app starts on the welcome window: when it `opened` no project (none was named, and
@@ -518,18 +775,50 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
     commit(s, prefs.clamped())
 }
 
-/// Binds a combination to a command, taking it from whichever command had it.
+/// Binds a combination to a command or one of the user's scripts, taking it from whichever
+/// command or script had it.
 fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
-    let id = text(p, "command").ok_or_else(|| Error::BadParam("'command' (a command id) is required".into()))?;
-    let own = own_shortcut(id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+    let (id, script) = match (text(p, "command"), text(p, "script")) {
+        (Some(id), _) => (Some(id), None),
+        (None, Some(name)) => {
+            let name = name.trim();
+            // Looked up in the whole folder, as it spells its files: however many scripts there are.
+            if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
+                return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
+            }
+            if let Some(keys) = p.get("shortcut").and_then(Value::as_str).and_then(spelled).filter(|keys| clipboard(keys)) {
+                return Err(Error::BadParam(format!("{keys} is the system's copy, cut or paste, which never reaches a script: pick other keys")));
+            }
+            (None, Some(name))
+        }
+        (None, None) => return Err(Error::BadParam("'command' (a command id) or 'script' (one of your scripts) is required".into())),
+    };
+    let own = match id {
+        Some(id) => own_shortcut(id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?,
+        None => "",
+    };
     let wanted = match p.get("shortcut").map(Value::as_str) {
         None => own.to_string(),
         Some(Some("")) => String::new(),
         Some(given) => given.and_then(spelled).ok_or_else(|| Error::BadParam(format!("{} is not a shortcut: write it like Ctrl+Shift+K", p["shortcut"])))?,
     };
+    let grid = id.is_some_and(gridkeys::on_grid);
+    if let Some(why) = gridkeys::reserved(&wanted).filter(|_| grid) {
+        return Err(Error::BadParam(format!("{wanted} cannot run a piano roll grid command: {why}")));
+    }
     let mut prefs = s.prefs();
-    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(|other| !wanted.is_empty() && *other != id && prefs.shortcut_of(other) == wanted).collect();
-    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain([(id, wanted)]) {
+    // The piano roll grid's commands have keys of their own there: they share none with the rest,
+    // and none with the scripts, which run everywhere else.
+    let taken = |keys: &str| !wanted.is_empty() && keys == wanted;
+    let rivals = |other: &&str| Some(*other) != id && gridkeys::on_grid(other) == grid;
+    let unbound: Vec<&str> = ALL.iter().map(|c| c.id).filter(rivals).filter(|other| taken(prefs.shortcut_of(other))).collect();
+    let unbound_scripts: Vec<String> =
+        prefs.script_shortcuts.iter().filter(|(other, keys)| !grid && Some(other.as_str()) != script && taken(keys)).map(|(other, _)| other.clone()).collect();
+    for other in &unbound_scripts {
+        prefs.script_shortcuts.remove(other);
+    }
+    let bound = id.map(|id| (id, wanted.clone()));
+    for (id, keys) in unbound.iter().map(|other| (*other, String::new())).chain(bound) {
         // Only what differs from the command's own is kept.
         if own_shortcut(id) == Some(keys.as_str()) {
             prefs.shortcuts.remove(id);
@@ -537,9 +826,39 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
             prefs.shortcuts.insert(id.to_string(), keys);
         }
     }
+    if let Some(name) = script {
+        if wanted.is_empty() {
+            prefs.script_shortcuts.remove(name);
+        } else {
+            prefs.script_shortcuts.insert(name.to_string(), wanted);
+        }
+    }
+    let shadowed = match id.filter(|_| grid) {
+        Some(id) => shadowed(&prefs, id),
+        None => Vec::new(),
+    };
     let mut out = commit(s, prefs)?;
     out["unbound"] = json!(unbound);
+    out["unbound_scripts"] = json!(unbound_scripts);
+    out["shadowed"] = json!(shadowed.iter().map(|(keys, command)| json!({"shortcut": keys, "command": command})).collect::<Vec<_>>());
     Ok(out)
+}
+
+/// The grid's second combinations ([`gridkeys::bindings`]: a move's with Ctrl, the second keys)
+/// that a shortcut now runs instead, where `id` is the command whose shortcut wins or whose
+/// combination loses. The command that lost one keeps its shortcut and its other combinations.
+fn shadowed(prefs: &Prefs, id: &str) -> Vec<(String, &'static str)> {
+    let all = gridkeys::bindings(|other| prefs.shortcut_of(other).to_string());
+    // The shortcuts themselves come first, one for each command that has one.
+    let count = gridkeys::COMMANDS.iter().filter(|c| !prefs.shortcut_of(c.id).is_empty()).count().min(all.len());
+    let (firsts, seconds) = all.split_at(count);
+    seconds
+        .iter()
+        .filter_map(|(keys, loser, _)| {
+            let winner = firsts.iter().find(|(first, other, _)| first == keys && other != loser).map(|(_, other, _)| *other)?;
+            (winner == id || *loser == id).then(|| (keys.clone(), *loser))
+        })
+        .collect()
 }
 
 impl Session {
@@ -594,6 +913,44 @@ pub(crate) mod tests {
         let out = bind(s, json!({"command": "edit.undo", "shortcut": "Ctrl+Shift+K"})).unwrap();
         assert_eq!((&out["unbound"], out["shortcuts"].get("options.get")), (&json!(["options.get"]), None), "back at its own: nothing to keep");
 
+        // The piano roll grid's keys are its own: the same combination there takes nothing elsewhere, and back.
+        let out = bind(s, json!({"command": "pianoRoll.moveLeft", "shortcut": "Ctrl+N"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("file.new")), (&json!([]), "Ctrl+N".into()));
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Ctrl+N"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("pianoRoll.moveLeft")), (&json!(["pianoRoll.moveLeft"]), String::new()));
+        bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
+        bind(s, json!({"command": "pianoRoll.moveLeft"})).unwrap();
+        // A grid shortcut that takes another grid command's second combination says so; Tab is refused there.
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Ctrl+Alt+Right"})).unwrap();
+        assert_eq!(out["shadowed"], json!([{"shortcut": "Ctrl+Alt+Right", "command": "pianoRoll.moveRight"}]));
+        let out = bind(s, json!({"command": "pianoRoll.addNote", "shortcut": "Backspace"})).unwrap();
+        assert_eq!(out["shadowed"], json!([{"shortcut": "Backspace", "command": "pianoRoll.deleteNotes"}]));
+        bind(s, json!({"command": "pianoRoll.addNote"})).unwrap();
+        // Another name for a key is the same combination: Alt+ArrowLeft is Move notes left's Alt+Left, and moves to Delete.
+        let out = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": "Alt+ArrowLeft"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("pianoRoll.deleteNotes")), (&json!(["pianoRoll.moveLeft"]), "Alt+Left".into()));
+        bind(s, json!({"command": "pianoRoll.deleteNotes"})).unwrap();
+        bind(s, json!({"command": "pianoRoll.moveLeft"})).unwrap();
+        assert_eq!(
+            (spelled("Ctrl+a"), spelled("Shift+KeyQ"), spelled("Numpad7"), spelled("Return")),
+            (Some("Ctrl+A".into()), Some("Shift+Q".into()), Some("7".into()), Some("Enter".into()))
+        );
+        // Help is Insert, NumpadEqual is Equals: each takes the key from the command that had it.
+        for (other, holder, own) in [("Help", "pianoRoll.addNote", "Insert"), ("NumpadEqual", "pianoRoll.lengthen", "Equals")] {
+            let out = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": other})).unwrap();
+            assert_eq!((&out["unbound"], shortcut_of("pianoRoll.deleteNotes")), (&json!([holder]), own.to_string()), "{other}");
+            bind(s, json!({"command": "pianoRoll.deleteNotes"})).unwrap();
+            bind(s, json!({"command": holder})).unwrap();
+        }
+        // A name for no key the keyboard has is refused: it could be another name for one that is taken.
+        assert!(matches!(bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": "Ctrl+Hyperspace"})), Err(Error::BadParam(_))));
+        for tab in ["Tab", "Shift+Tab", "Escape", "Esc"] {
+            let Err(Error::BadParam(why)) = bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": tab})) else { panic!("{tab} was accepted") };
+            assert!(why.contains("grid"), "{why}");
+        }
+        assert_eq!(shortcut_of("pianoRoll.deleteNotes"), "Delete");
+        assert_eq!((shortcut_of("pianoRoll.moveLeft"), shortcut_of("marker.prev")), ("Alt+Left".into(), "Alt+Left".into()));
+
         // '' unbinds; leaving the shortcut out gives the command its own back, taking it from its holder.
         bind(s, json!({"command": "edit.undo", "shortcut": ""})).unwrap();
         assert_eq!(shortcut_of("edit.undo"), "");
@@ -603,14 +960,166 @@ pub(crate) mod tests {
         // A command that does not exist or a string that is no shortcut is an error, and changes nothing.
         let kept = s.prefs();
         assert!(matches!(bind(s, json!({"command": "no.such", "shortcut": "Ctrl+K"})), Err(Error::UnknownCommand(_))));
-        for bad in [json!("Ctrl+"), json!("Ctrl"), json!("Hyper+K"), json!("+"), json!("Ctrl+K+L"), json!("Ctrl+ K"), json!(7), json!("K".repeat(40))] {
+        for bad in [
+            json!("Ctrl+"),
+            json!("Ctrl"),
+            json!("Hyper+K"),
+            json!("+"),
+            json!("Ctrl+K+L"),
+            json!("Ctrl+ K"),
+            json!(7),
+            json!("K".repeat(40)),
+            json!("Ctrl+Keys"),
+            json!("Ctrl+Key"),
+            json!("Ctrl+Digit"),
+            json!("Ctrl+Numpad10"),
+        ] {
             let Err(Error::BadParam(why)) = bind(s, json!({"command": "file.save", "shortcut": bad})) else { panic!("{bad} was accepted") };
             assert!(why.contains("not a shortcut"), "{why}");
         }
         assert!(bind(s, json!({"shortcut": "Ctrl+K"})).is_err());
         assert_eq!(s.prefs(), kept);
 
-        assert_eq!(s.execute("options.resetShortcuts", &json!({})).unwrap()["shortcuts"], json!({}));
+        // The user's scripts are bound by name, and share the combinations with the commands.
+        for name in ["Faster", "Slower"] {
+            s.execute("script.save", &json!({"name": name, "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
+        }
+        let out = bind(s, json!({"script": " Faster ", "shortcut": "Shift+Ctrl+Y"})).unwrap();
+        assert_eq!((&out["script_shortcuts"], &out["unbound"], &out["unbound_scripts"]), (&json!({"Faster": "Ctrl+Shift+Y"}), &json!([]), &json!([])));
+        store(None);
+        assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("Ctrl+Shift+Y", ""), "a later run finds it on disk");
+        // Taken by another script, it moves; taken by a command, the script loses it, and the other way round.
+        let out = bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound_scripts"], &out["script_shortcuts"]), (&json!(["Faster"]), &json!({"Slower": "Ctrl+Shift+Y"})));
+        let out = bind(s, json!({"command": "file.open", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound_scripts"], &out["script_shortcuts"], shortcut_of("file.open")), (&json!(["Slower"]), &json!({}), "Ctrl+Shift+Y".into()));
+        let out = bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+        assert_eq!((&out["unbound"], shortcut_of("file.open")), (&json!(["file.open"]), String::new()));
+        // A script has no shortcut of its own: left out or '' it has none.
+        bind(s, json!({"script": "Faster", "shortcut": "Alt+Y"})).unwrap();
+        assert_eq!(bind(s, json!({"script": "Faster"})).unwrap()["script_shortcuts"], json!({"Slower": "Ctrl+Shift+Y"}));
+        // A script that does not exist, or a string that is no shortcut, is an error that changes nothing.
+        let kept = s.prefs();
+        assert!(matches!(bind(s, json!({"script": "None such", "shortcut": "Ctrl+K"})), Err(Error::NotFound(_))));
+        // The system's copy, cut and paste never reach a script: asked for, they are an error
+        // that leaves Edit ▸ Copy and the rest their keys; set directly, they are dropped.
+        for keys in ["Ctrl+C", "Ctrl+Shift+V", "Ctrl+Alt+X", "Ctrl+Insert", "Shift+Insert", "Shift+Delete", "Copy", "Paste", "Ctrl+KeyC"] {
+            let Err(Error::BadParam(why)) = bind(s, json!({"script": "Faster", "shortcut": keys})) else { panic!("{keys} was given to a script") };
+            assert!(why.contains("copy, cut or paste"), "{why}");
+        }
+        assert_eq!((shortcut_of("edit.copy"), shortcut_of("edit.paste")), ("Ctrl+C".into(), "Ctrl+V".into()));
+        assert!(!clipboard("Ctrl+K") && !clipboard("C") && !clipboard("Alt+V") && !clipboard("Delete") && !clipboard("Insert"));
+        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+Shift+C", "Slower": "Ctrl+Shift+Y"}})).unwrap();
+        assert_eq!(out["script_shortcuts"], json!({"Slower": "Ctrl+Shift+Y"}));
+        assert!(matches!(bind(s, json!({"script": "Faster", "shortcut": "Ctrl+"})), Err(Error::BadParam(_))));
+        assert_eq!(s.prefs(), kept);
+        // A binding to a script that is gone, or to no shortcut, is dropped when the file is read.
+        bind(s, json!({"script": "Faster", "shortcut": "Alt+Y"})).unwrap();
+        std::fs::remove_file(crate::scripts::folder().unwrap().join("Faster.loopscript")).unwrap();
+        let path = file().unwrap();
+        let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        on_disk["script_shortcuts"]["Slower "] = json!("Ctrl+J");
+        std::fs::write(&path, on_disk.to_string()).unwrap();
+        store(None);
+        assert_eq!(json!(stored().script_shortcuts), json!({"Slower": "Ctrl+Shift+Y"}));
+        // Dropped on disk too: a script made again under the name later does not get the key back.
+        s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
+        store(None);
+        assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
+
+        // A combination is never shared: set directly, a command keeps its own, and of two
+        // scripts the first by name keeps it; so does a later run.
+        s.execute("script.save", &json!({"name": "Other", "text": "transport.stop"})).unwrap();
+        let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+S", "Slower": "Alt+Y", "Other": "Alt+Y"}})).unwrap();
+        assert_eq!((&out["script_shortcuts"], shortcut_of("file.save")), (&json!({"Other": "Alt+Y"}), "Ctrl+S".into()));
+        store(None);
+        assert_eq!(json!(stored().script_shortcuts), json!({"Other": "Alt+Y"}));
+        // Another name for a key (as earlier versions kept some) is read as that key, in its one
+        // spelling: Save's S stays Save's, and what is free is kept.
+        let out = s
+            .execute(
+                "options.set",
+                &json!({"shortcuts": {"file.open": "Ctrl+Shift+Digit7"}, "script_shortcuts": {"Faster": "Ctrl+KeyS", "Slower": "Alt+KeyQ", "Other": "Ctrl+s"}}),
+            )
+            .unwrap();
+        assert_eq!((&out["script_shortcuts"], &out["shortcuts"]), (&json!({"Slower": "Alt+Q"}), &json!({"file.open": "Ctrl+Shift+7"})));
+        for (name, key) in [("Esc", "Escape"), ("ArrowUp", "Up"), ("a", "A"), ("KeyZ", "Z"), ("Numpad3", "3"), ("F12", "F12")] {
+            assert_eq!(key_named(name), Some(key), "{name}");
+        }
+        for name in ["Keya", "Key", "aa", "Digit10", "Numpad", "Del"] {
+            assert_eq!(key_named(name), None, "{name}");
+        }
+        s.execute("options.set", &json!({"shortcuts": {}, "script_shortcuts": {"Other": "Alt+Y"}})).unwrap();
+
+        // A script is taken for gone only when no file is spelled as its name: one that a listing
+        // of the folder leaves out (it lists so many) keeps its key, and can be bound by name.
+        let folder = crate::scripts::folder().unwrap();
+        for n in 0..1000 {
+            std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
+        }
+        store(None);
+        assert_eq!((crate::scripts::names().len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        assert_eq!(crate::scripts::all_names().map(|all| all.len()), Some(1003));
+        for name in ["Filler 0000", "Filler 0999", "Faster", "Slower"] {
+            assert_eq!(bind(s, json!({"script": name, "shortcut": "Alt+Q"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y", "{name}");
+            assert_eq!(stored().script_shortcut(name), "Alt+Q", "{name}");
+        }
+        for n in 0..1000 {
+            std::fs::remove_file(folder.join(format!("Filler {n:04}.loopscript"))).unwrap();
+        }
+        // An entry named like a script that is none (here a folder) is passed over; the scripts
+        // beside it are listed, and can be bound.
+        std::fs::create_dir_all(folder.join("Broken.loopscript")).unwrap();
+        let all = crate::scripts::scan();
+        assert!(all.as_ref().is_some_and(|all| all.whole && all.names.contains("Other") && !all.names.contains("Broken") && all.unsure.is_empty()));
+        assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
+        let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
+        assert!(gone("Filler 0000") && gone(" Other") && gone("a/b") && gone("other") && gone("Broken") && !gone("Other"));
+        assert!(!crate::scripts::gone("Filler 0000", None), "a folder that could not be read says nothing");
+        // An entry that could not be looked at, or a folder not read to its end, says nothing of
+        // the names in question, and the others are judged as ever.
+        let unsure = crate::scripts::Listing { unsure: ["Odd".to_string()].into(), ..all.clone().unwrap_or_default() };
+        assert!(!crate::scripts::gone("Odd", Some(&unsure)) && crate::scripts::gone("Gone", Some(&unsure)) && !crate::scripts::gone("Other", Some(&unsure)));
+        let cut_short = crate::scripts::Listing { whole: false, ..all.clone().unwrap_or_default() };
+        assert!(!crate::scripts::gone("Gone", Some(&cut_short)) && crate::scripts::gone(" Gone", Some(&cut_short)));
+        std::fs::remove_dir(folder.join("Broken.loopscript")).unwrap();
+        // A link to nothing named like a script (where this system lets a test make links): the
+        // lookup of it fails, which costs the scripts beside it nothing, and its binding goes.
+        let ghost = folder.join("Ghost.loopscript");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(folder.join("nowhere"), &ghost).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(folder.join("nowhere"), &ghost).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            let listing = crate::scripts::scan().unwrap();
+            assert!(listing.whole && listing.names.contains("Other") && !listing.names.contains("Ghost") && !listing.unsure.contains("Ghost"), "{listing:?}");
+            assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
+            assert!(matches!(bind(s, json!({"script": "Ghost", "shortcut": "Alt+G"})), Err(Error::NotFound(_))));
+            let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            on_disk["script_shortcuts"]["Ghost"] = json!("Alt+G");
+            std::fs::write(&path, on_disk.to_string()).unwrap();
+            store(None);
+            assert_eq!((stored().script_shortcut("Ghost"), stored().script_shortcut("Other")), ("", "Alt+Y"));
+            std::fs::remove_file(&ghost).unwrap();
+        }
+        // A script renamed only in case is another name, wherever the system would find it by either.
+        std::fs::rename(folder.join("Other.loopscript"), folder.join("OTHER.loopscript")).unwrap();
+        store(None);
+        assert_eq!((stored().script_shortcut("Other"), stored().script_shortcut("OTHER")), ("", ""));
+        std::fs::rename(folder.join("OTHER.loopscript"), folder.join("Other.loopscript")).unwrap();
+        let out = s.execute("options.set", &json!({"shortcuts": {"file.save": ""}, "script_shortcuts": {"Faster": "Ctrl+S"}})).unwrap();
+        assert_eq!(out["script_shortcuts"], json!({"Faster": "Ctrl+S"}), "a command that gave it up leaves it free");
+        s.execute("options.set", &json!({"shortcuts": {}})).unwrap();
+        assert_eq!((stored().script_shortcut("Faster"), shortcut_of("file.save")), ("", "Ctrl+S".into()), "and taking it back takes it from the script");
+        std::fs::write(&path, br#"{"script_shortcuts": {"Slower": "Ctrl+", "Gone": "Alt+K"}}"#).unwrap();
+        store(None);
+        assert!(stored().script_shortcuts.is_empty());
+        bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
+
+        let out = s.execute("options.resetShortcuts", &json!({})).unwrap();
+        assert_eq!((&out["shortcuts"], &out["script_shortcuts"]), (&json!({}), &json!({})));
         assert_eq!((shortcut_of("edit.undo"), shortcut_of("file.open")), ("Ctrl+Z".into(), "Ctrl+O".into()));
         store(None);
         assert!(stored().shortcuts.is_empty(), "the reset is on disk too");
@@ -742,7 +1251,7 @@ pub(crate) mod tests {
             "theme": "light", "layout": "windows", "metronome": true, "typing_keyboard": false, "record_audio": true, "output_device": "Speakers", "input_device": "Mic",
             "precount": true, "start_on_input": true, "blend_notes": false, "loop_record": false, "step_edit": true, "auto_scroll": false, "record_automation": true,
             "buffer_size": 256, "sample_rate": 44100, "ui_scale": 1.25, "autosave_secs": 60, "default_tempo": 96.0,
-            "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "hidden_toolbars": ["snap"],
+            "midi_inputs": ["Keys", "Pads"], "midi_velocity": {"Keys": {"curve": "soft", "amount": 0.25}}, "shortcuts": {"file.save": "Ctrl+K"}, "script_shortcuts": {}, "hidden_toolbars": ["snap"],
             "backups_keep": 3, "backup_folder": "", "favorite_plugins": ["pluck"], "hidden_plugins": ["delay"],
             "background": "grid", "background_tone": "mint", "groups": true,
             "midi_output_port": "Synth", "midi_remote": true, "midi_output": true, "midi_sync": false,
@@ -753,7 +1262,7 @@ pub(crate) mod tests {
         let recording = json!({"punch": true, "input_channel": 2, "input_stereo": false, "mono_files": false, "record_offset_ms": 3.5, "monitor_track": 4});
         let sync = json!({"midi_clock_in": true, "midi_timecode": true, "timecode_fps": 30});
         let installed = json!({"plugin_folders": [], "favorite_installed": ["clap:c:/p/keys.clap:keys"], "hidden_installed": []});
-        for more in [recording, sync, installed] {
+        for more in [recording, sync, installed, json!({"always_piano_roll": true})] {
             wanted.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         }
         assert_eq!(s.execute("options.set", &wanted).unwrap(), wanted);
@@ -834,6 +1343,40 @@ pub(crate) mod tests {
             store(None);
             assert_eq!((stored().theme, stored().layout, stored().version), (theme, layout, PREFS_VERSION));
         }
+        // Before version 4 every file named interface scale, high contrast and reduce motion (an
+        // ordinary exit wrote them all): as they came (100%, off, off), each follows the system
+        // now, set otherwise it holds. From version 4 on what a file names holds, 100% and off
+        // included; what it does not name, or names as null, follows the system.
+        let sight = |prefs: Prefs| (prefs.ui_scale, prefs.high_contrast, prefs.reduce_motion);
+        for (file, wanted) in [
+            (&br#"{"version": 3, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#[..], (None, None, None)),
+            (br#"{"version": 2, "ui_scale": 1.5, "high_contrast": true, "reduce_motion": true}"#, (Some(1.5), Some(true), Some(true))),
+            (br#"{"version": 3, "ui_scale": 1.0, "high_contrast": true, "reduce_motion": false}"#, (None, Some(true), None)),
+            (br#"{"version": 4, "ui_scale": 1.0, "high_contrast": false, "reduce_motion": false}"#, (Some(1.0), Some(false), Some(false))),
+            (br#"{"version": 4, "theme": "dark"}"#, (None, None, None)),
+            (br#"{"version": 4, "ui_scale": null, "high_contrast": null}"#, (None, None, None)),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            store(None);
+            assert_eq!(sight(stored()), wanted, "{}", String::from_utf8_lossy(file));
+        }
+        // A whole file as version 3 wrote it on exit: the three follow the system, the rest is kept.
+        let mut old = json!(Prefs { metronome: true, autosave_secs: 60, theme: Theme::Light, layout: Windows, ..Prefs::default() });
+        for (key, value) in [("version", json!(3)), ("ui_scale", json!(1.0)), ("high_contrast", json!(false)), ("reduce_motion", json!(false))] {
+            old[key] = value;
+        }
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        store(None);
+        let read = stored();
+        assert_eq!(sight(read.clone()), (None, None, None));
+        assert_eq!(read, Prefs { metronome: true, autosave_secs: 60, theme: Theme::Light, layout: Windows, ..Prefs::default() });
+        assert_eq!(read.version, PREFS_VERSION);
+        // null hands a setting back to the system.
+        let mut follows = Session::default();
+        follows.execute("options.set", &json!({"ui_scale": 2.0, "high_contrast": true, "reduce_motion": false})).unwrap();
+        assert_eq!(sight(stored()), (Some(2.0), Some(true), Some(false)));
+        let out = follows.execute("options.set", &json!({"ui_scale": null, "high_contrast": null, "reduce_motion": null})).unwrap();
+        assert_eq!((sight(stored()), &out["high_contrast"]), ((None, None, None), &Value::Null));
         // The layout switched is kept.
         let mut desk = Session::default();
         desk.execute("view.layout", &json!({"tiled": false})).unwrap();

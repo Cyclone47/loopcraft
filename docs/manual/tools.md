@@ -97,4 +97,4 @@ they answered under a prompt that runs a command as you type it: see
 - The riff machine and the chord tool write to one channel and replace its notes in the pattern.
 - The pickers do not search your sound folders; the browser does.
 - The effects in the plugin picker were not tried for this manual, only the instruments.
-- Your own macros are scripts (Tools ▸ Scripts); they cannot be given keyboard shortcuts yet.
+- Your own macros are scripts (Tools ▸ Scripts); give one a key in Options ▸ Keyboard shortcuts.

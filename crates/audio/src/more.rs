@@ -3,7 +3,7 @@
 //! place that hands a block to the right one. Like every effect's memory, theirs is made with the
 //! chain ([`More::new`], off the audio thread) and nothing is allocated as they run.
 
-use loopcraft_project::{PPQ, Plugin, PluginKind};
+use loopcraft_project::{PPQ, Plugin, PluginKind, envelope_controller as ev};
 
 use crate::lofi::LoFi;
 use crate::meter::{Loudness, Maximizer, Peak, Tuner};
@@ -24,11 +24,15 @@ pub(crate) struct Song {
     pub tps: f64,
     /// Ticks a bar of that signature.
     pub bar: f64,
+    /// Whether the mixer plays with its transport stopped (or counting in), rather than the song
+    /// playing or a selection being rendered offline: what makes a sound of its own only while
+    /// the song runs (the Lo-Fi's hiss and crackle) is silent then.
+    pub stopped: bool,
 }
 
 impl Default for Song {
     fn default() -> Self {
-        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4) }
+        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false }
     }
 }
 
@@ -79,6 +83,7 @@ pub(crate) enum More {
     Loudness(Box<Loudness>),
     Tuner(Box<Tuner>),
     Peak(Peak),
+    Envelope(Envelope),
 }
 
 impl More {
@@ -94,6 +99,7 @@ impl More {
             PluginKind::Loudness => More::Loudness(Box::new(Loudness::new(sr))),
             PluginKind::Tuner => More::Tuner(Box::new(Tuner::new(sr))),
             PluginKind::PeakController => More::Peak(Peak::default()),
+            PluginKind::EnvelopeController => More::Envelope(Envelope::default()),
             _ => return None,
         })
     }
@@ -109,6 +115,8 @@ impl More {
             More::Loudness(fx) => fx.process(l, r, ctx),
             More::Tuner(fx) => fx.process(p, l, r),
             More::Peak(fx) => fx.process(p, l, r, ctx),
+            // The notes move it ([`Envelope::follow`]); the sound passes as it is.
+            More::Envelope(_) => {}
         }
     }
 
@@ -122,7 +130,7 @@ impl More {
             More::Maximizer(fx) => fx.settle(floor),
             More::Loudness(fx) => fx.settle(floor),
             More::Peak(fx) => fx.settle(floor),
-            More::Shaper(_) | More::Stutter(_) | More::Tuner(_) => true,
+            More::Shaper(_) | More::Stutter(_) | More::Tuner(_) | More::Envelope(_) => true,
         }
     }
 
@@ -144,11 +152,72 @@ impl More {
         }
     }
 
-    /// The level a Peak Controller has followed its input to; `None` for any other effect.
+    /// The level a controller has followed its input or its notes to; `None` for any other effect.
     pub fn level(&self) -> Option<f32> {
         match self {
             More::Peak(fx) => Some(fx.level()),
+            More::Envelope(fx) => Some(fx.level()),
             _ => None,
         }
+    }
+}
+
+/// The Envelope Controller: an attack, decay, sustain and release that each triggering note starts
+/// from where the envelope stands, read once a block by the renderer as the Peak Controller is.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Envelope {
+    level: f32,
+    /// Rising toward the top, until it gets there or the notes are let go.
+    rising: bool,
+    /// What it listens to ([`Trigger`]), and the frame of the renderer's clock it began to: a note
+    /// that started before it, which it never heard start, is not its own ([`Envelope::listen`]).
+    listening: Option<(Trigger, f64)>,
+}
+
+/// What an Envelope Controller listens to: every note (`None`), or the notes of one channel, by
+/// its id (`Some(None)`: a channel that is not there).
+pub(crate) type Trigger = Option<Option<u32>>;
+
+impl Envelope {
+    /// The level as the last block left it, 0..1.
+    pub fn level(&self) -> f32 {
+        self.level
+    }
+
+    /// Listens to `trigger` from here on, and answers with the frame of the renderer's clock its
+    /// notes start from: the one it began to listen to `trigger` at, or `now` as it begins (it is
+    /// new, or set to another channel). Notes that started before then never start it or hold it;
+    /// those that start from then on (a step or an echo that was waiting included) do.
+    pub fn listen(&mut self, trigger: Trigger, now: f64) -> f64 {
+        match self.listening {
+            Some((heard, since)) if heard == trigger => since,
+            _ => {
+                (self.listening, self.rising) = (Some((trigger, now)), false);
+                now
+            }
+        }
+    }
+
+    /// Runs the envelope over a block of `frames`: `starts(i)` whether a triggering note starts at
+    /// frame `i`, `held(i)` whether one is held there.
+    pub fn follow(&mut self, p: &Plugin, sr: f32, frames: usize, mut starts: impl FnMut(usize) -> bool, mut held: impl FnMut(usize) -> bool) {
+        let frames_of = |ms: f32| (ms / 1000.0 * sr).max(1.0);
+        let toward = |ms: f32| 1.0 - (-1.0 / frames_of(ms)).exp();
+        let rise = 1.0 / frames_of(p.get(ev::ATTACK));
+        let (decay, release, sustain) = (toward(p.get(ev::DECAY)), toward(p.get(ev::RELEASE)), p.get(ev::SUSTAIN).clamp(0.0, 1.0));
+        for i in 0..frames {
+            // A note may be held from a little after it starts (a sampler's delay): it rises then.
+            self.rising |= starts(i);
+            if !held(i) {
+                self.level -= self.level * release;
+            } else if self.rising {
+                // The top is where the attack ends, on the frame it gets there.
+                self.level = (self.level + rise).min(1.0);
+                self.rising = self.level < 1.0;
+            } else {
+                self.level += (sustain - self.level) * decay;
+            }
+        }
+        self.level = if self.level.is_finite() { self.level.clamp(0.0, 1.0) } else { 0.0 };
     }
 }

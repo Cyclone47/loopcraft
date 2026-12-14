@@ -52,6 +52,7 @@ pub(crate) fn relist(s: &mut Session, order: &[usize]) {
     }
     // A selected pattern that went leaves the one that took its place selected.
     s.pattern = now(selected).unwrap_or(selected).min(s.project.patterns.len().saturating_sub(1));
+    crate::midiio::follow_patterns(s, now);
 }
 
 /// The addressed pattern's place, which must exist.

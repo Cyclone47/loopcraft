@@ -19,7 +19,7 @@ fn session(name: &str) -> (Session, PathBuf, usize) {
     let wave = |phase: f32| (0..8000).map(|i| (i as f32 * 0.05 + phase).sin() * 0.25).collect();
     s.add_sample("vocal.wav", AudioBuffer { sample_rate: 8000, channels: vec![wave(0.0), wave(1.0)] });
     let plugin = Plugin { sample: "vocal.wav".into(), ..Plugin::new(PluginKind::Sampler) };
-    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() }).unwrap();
     s.channel = i;
     run(&mut s, "audio.edit", json!({"channel": i}));
     (s, dir, i)
@@ -89,7 +89,8 @@ fn closing_the_editor_or_moving_it_to_another_sample_applies_its_edits() {
 
     // Another sampler: opening the editor on it applies what the first had.
     s.add_sample("other.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 4000]] });
-    let other = s.edit().add_channel(Channel { plugin: Plugin { sample: "other.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() });
+    let other =
+        s.edit().add_channel(Channel { plugin: Plugin { sample: "other.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
     run(&mut s, "audio.edit", json!({"channel": i}));
     run(&mut s, "audio.op", json!({"op": "reverse"}));
     // An edit asked of another sample while these are open is refused: they would be lost.
@@ -127,7 +128,8 @@ fn cut_copy_and_paste_work_within_a_sample_and_between_samples() {
     // Mixed into another sample, mono at another rate: made like it, and added in.
     run(&mut s, "audio.edit", json!({"open": false}));
     s.add_sample("pad.wav", AudioBuffer { sample_rate: 4000, channels: vec![vec![0.1; 1000]] });
-    let other = s.edit().add_channel(Channel { plugin: Plugin { sample: "pad.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() });
+    let other =
+        s.edit().add_channel(Channel { plugin: Plugin { sample: "pad.wav".into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
     run(&mut s, "audio.op", json!({"channel": other, "op": "pasteMix", "cursor": 900}));
     let mixed = shown(&s);
     assert_eq!((mixed.sample_rate, mixed.channels.len(), mixed.frames()), (4000, 1, 1000), "the clip is 100 frames at 8 kHz: 50 at 4 kHz, inside the sample");
@@ -214,6 +216,34 @@ fn an_effect_renders_over_the_selection_with_its_tail_now_or_as_a_job() {
         assert!(s.execute("audio.op", &bad).is_err(), "{bad}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn no_effect_renders_at_a_rate_far_outside_the_usual() {
+    let mut s = Session::default();
+    s.add_sample("odd.wav", AudioBuffer { sample_rate: 1, channels: vec![vec![0.5; 100]] });
+    let plugin = Plugin { sample: "odd.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    run(&mut s, "audio.edit", json!({"channel": i}));
+    for kind in ["convolution", "reverb"] {
+        let refused = s.execute("audio.op", &json!({"op": "effect", "kind": kind, "from": 0, "to": 100}));
+        assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("1 Hz")), "{refused:?}");
+    }
+    assert_eq!(shown(&s).sample_rate, 1);
+
+    // Nor at a rate an effect's impulse response would take megabytes of filter to reach.
+    let mut s = Session::default();
+    s.add_sample("clip.wav", AudioBuffer { sample_rate: 4001, channels: vec![vec![0.5; 100]] });
+    s.add_sample("far.wav", AudioBuffer { sample_rate: 384_000, channels: vec![vec![0.5; 100]] });
+    let plugin = Plugin { sample: "clip.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+    let i = s.edit().add_channel(Channel { plugin, ..Channel::default() });
+    run(&mut s, "audio.edit", json!({"channel": i}));
+    run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "convolution"}));
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": "far.wav"}));
+    let refused = s.execute("audio.op", &json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
+    assert!(matches!(&refused, Err(crate::Error::BadParam(m)) if m.contains("far.wav")), "{refused:?}");
+    run(&mut s, "mixer.effect", json!({"insert": 1, "slot": 0, "sample": ""}));
+    run(&mut s, "audio.op", json!({"op": "effect", "insert": 1, "slot": 0, "from": 0, "to": 100}));
 }
 
 #[test]

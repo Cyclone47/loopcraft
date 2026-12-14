@@ -14,8 +14,10 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use clap_sys::audio_buffer::clap_audio_buffer;
 use clap_sys::entry::clap_plugin_entry;
 use clap_sys::events::{
-    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_NOTE_EXPRESSION_PRESSURE,
-    clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression, clap_input_events, clap_output_events,
+    CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON, CLAP_EVENT_TRANSPORT,
+    CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_PLAYING, clap_event_header, clap_event_midi, clap_event_note, clap_event_note_expression,
+    clap_event_transport, clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports};
 use clap_sys::ext::gui::{CLAP_EXT_GUI, clap_host_gui, clap_plugin_gui, clap_window, clap_window_handle};
@@ -24,12 +26,13 @@ use clap_sys::ext::params::{CLAP_EXT_PARAMS, clap_host_params};
 use clap_sys::ext::state::{CLAP_EXT_STATE, clap_plugin_state};
 use clap_sys::ext::thread_check::{CLAP_EXT_THREAD_CHECK, clap_host_thread_check};
 use clap_sys::factory::plugin_factory::{CLAP_PLUGIN_FACTORY_ID, clap_plugin_factory};
+use clap_sys::fixedpoint::{CLAP_BEATTIME_FACTOR, CLAP_SECTIME_FACTOR};
 use clap_sys::host::clap_host;
 use clap_sys::plugin::clap_plugin;
 use clap_sys::process::clap_process;
 use clap_sys::stream::{clap_istream, clap_ostream};
 use clap_sys::version::{CLAP_VERSION, clap_version_is_compatible};
-use loopcraft_audio::hosted::{Note, Plugin as Played, Touch};
+use loopcraft_audio::hosted::{Note, Plugin as Played, Saver, Touch, Transport};
 
 use crate::{guard, main_thread};
 
@@ -697,6 +700,40 @@ fn midi(n: &Note) -> [u8; 3] {
     }
 }
 
+/// `x` in CLAP's fixed point, `factor` to the unit; 0 for what is not a number.
+fn fixed(x: f64, factor: i64) -> i64 {
+    // (A float cast to an integer saturates.)
+    if x.is_finite() { (x * factor as f64).round() as i64 } else { 0 }
+}
+
+/// Where the song is, as CLAP tells a plugin: its tempo, signature, play state and position in
+/// quarter notes and in seconds. No loop is told.
+fn transport_of(t: &Transport) -> clap_event_transport {
+    let playing = if t.playing { CLAP_TRANSPORT_IS_PLAYING } else { 0 };
+    clap_event_transport {
+        header: clap_event_header {
+            size: size_of::<clap_event_transport>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_TRANSPORT,
+            flags: 0,
+        },
+        flags: CLAP_TRANSPORT_HAS_TEMPO | CLAP_TRANSPORT_HAS_BEATS_TIMELINE | CLAP_TRANSPORT_HAS_SECONDS_TIMELINE | CLAP_TRANSPORT_HAS_TIME_SIGNATURE | playing,
+        song_pos_beats: fixed(t.quarters, CLAP_BEATTIME_FACTOR),
+        song_pos_seconds: fixed(t.seconds, CLAP_SECTIME_FACTOR),
+        tempo: if t.tempo.is_finite() && t.tempo > 0.0 { t.tempo } else { 120.0 },
+        tempo_inc: 0.0,
+        loop_start_beats: 0,
+        loop_end_beats: 0,
+        loop_start_seconds: 0,
+        loop_end_seconds: 0,
+        bar_start: fixed(t.bar_start, CLAP_BEATTIME_FACTOR),
+        bar_number: i32::try_from(t.bar).unwrap_or(i32::MAX),
+        tsig_num: u16::try_from(t.beats.max(1)).unwrap_or(u16::MAX),
+        tsig_denom: u16::try_from(t.unit.max(1)).unwrap_or(u16::MAX),
+    }
+}
+
 unsafe extern "C" fn events_size(list: *const clap_input_events) -> u32 {
     // SAFETY: `ctx` is the `Clap::order` of the process call that handed the list over.
     unsafe { (*(*list).ctx.cast::<Vec<*const clap_event_header>>()).len() as u32 }
@@ -715,7 +752,7 @@ unsafe extern "C" fn events_out(_list: *const clap_output_events, _event: *const
 static NO_EVENTS_OUT: clap_output_events = clap_output_events { ctx: ptr::null_mut(), try_push: Some(events_out) };
 
 impl Played for Clap {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         let Some(instance) = self.instance.as_ref().filter(|i| i.crash().is_none()) else {
             if self.instrument {
                 l.fill(0.0);
@@ -804,10 +841,11 @@ impl Played for Clap {
         };
         let audio_in = buffer(&mut self.in_ptrs, ins);
         let mut audio_out = buffer(&mut self.out_ptrs, declared.min(outs));
+        let transport = transport_of(transport);
         let process = clap_process {
             steady_time: self.steady,
             frames_count: frames as u32,
-            transport: ptr::null(),
+            transport: &transport,
             audio_inputs: &audio_in,
             audio_outputs: &mut audio_out,
             audio_inputs_count: u32::from(ins > 0),
@@ -851,8 +889,12 @@ impl Played for Clap {
     }
 
     fn save(&mut self) -> Option<Vec<u8>> {
+        self.saver().and_then(|read| read())
+    }
+
+    fn saver(&self) -> Option<Saver> {
         let instance = self.instance.clone()?;
-        main_thread::run(move || instance.save()).ok().flatten()
+        Some(Box::new(move || main_thread::run(move || instance.save()).ok().flatten()))
     }
 
     fn handle(&self) -> u64 {

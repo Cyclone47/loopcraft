@@ -270,16 +270,26 @@ fn footer(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
     }
 }
 
-/// Tools ▸ Scripts, below its commands: the user's scripts (a click runs one, and a failure shows
-/// in the Script output window) and the folder they are kept in.
+/// Runs the user's script `name`, as one undo step; a failure shows in the Script output window.
+/// Tools ▸ Scripts and the script's keyboard shortcut both run it here.
+pub(crate) fn run(app: &mut LoopcraftApp, name: &str) {
+    if app.exec("script.run", json!({"name": name})).is_none() {
+        app.session.view.tools.script_output = true;
+    }
+}
+
+/// Tools ▸ Scripts, below its commands: the user's scripts with their shortcuts (a click runs one)
+/// and the folder they are kept in.
 pub(crate) fn menu(app: &mut LoopcraftApp, ui: &mut Ui) {
     let names = loopcraft_engine::scripts::names();
     if !names.is_empty() {
         ui.separator();
     }
+    let shortcuts = loopcraft_engine::prefs::script_shortcuts();
     for name in names {
-        if widgets::menu_item(app, ui, "menu.scripts.run", &name, &name, true) && app.exec("script.run", json!({"name": name})).is_none() {
-            app.session.view.tools.script_output = true;
+        let keys = shortcuts.get(&name).map(String::as_str).unwrap_or_default();
+        if widgets::menu_entry(app, ui, "menu.scripts.run", &name, &name, widgets::MenuRow::new(name.as_str()).shortcut(keys), true) {
+            run(app, &name);
         }
     }
     ui.separator();
@@ -390,6 +400,105 @@ mod tests {
         assert!(offer("transport.te").starts_with("Tab: transport.tempo"));
         assert_eq!(offer("zzz"), "No command begins with 'zzz'");
         assert!(offer("").starts_with("Type a command"));
+    }
+
+    /// A script bound in the preferences runs from its keys pressed on the control channel, as one
+    /// undo step, and the next start of the app still has it bound.
+    #[test]
+    fn a_script_runs_by_its_shortcut_and_keeps_it_across_a_restart() {
+        use crate::rig::{Rig, sandbox};
+        let dir = sandbox("script-keys");
+        let press = |rig: &mut Rig| rig.send("ui.key", json!({"key": "D", "ctrl": true, "shift": true}));
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        let tempo = rig.app().session.project.tempo;
+        rig.run("script.save", json!({"name": "Double time", "text": "transport.tempo {\"bpm\": 174}\ntransport.tempo {\"bpm\": 175}"}));
+        rig.run("options.shortcut", json!({"script": "Double time", "shortcut": "Ctrl+Shift+D"}));
+        press(&mut rig);
+        assert_eq!(rig.app().session.project.tempo, 175.0, "{}", rig.app().status);
+        // The same run as Tools ▸ Scripts: all of it is one undo step.
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.tempo, tempo);
+        // A script that is gone says why where scripts say it, and changes nothing.
+        std::fs::remove_file(loopcraft_engine::scripts::folder().unwrap().join("Double time.loopscript")).unwrap();
+        press(&mut rig);
+        assert!(rig.app().session.view.tools.script_output && rig.app().session.project.tempo == tempo);
+        drop(rig);
+
+        // The next start reads the binding from disk; the script is back by then.
+        Session::default().execute("script.save", &json!({"name": "Double time", "text": "transport.tempo {\"bpm\": 99}"})).unwrap();
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        assert_eq!(loopcraft_engine::prefs::script_shortcuts().get("Double time").map(String::as_str), Some("Ctrl+Shift+D"));
+        press(&mut rig);
+        assert_eq!(rig.app().session.project.tempo, 99.0);
+
+        // A combination a command has cannot be given to a script behind the editor's back: the
+        // command keeps it, before and after the next start.
+        let out = rig.run("options.set", json!({"script_shortcuts": {"Double time": "Ctrl+M"}}));
+        assert_eq!(out["script_shortcuts"], json!({}));
+        drop(rig);
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.send("ui.key", json!({"key": "M", "ctrl": true}));
+        assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is the metronome's");
+        drop(rig);
+        // Nor under another name of the same key, written into the file by hand.
+        std::fs::write(dir.join("prefs.json"), br#"{"version": 3, "script_shortcuts": {"Double time": "Ctrl+KeyM"}}"#).unwrap();
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        assert!(loopcraft_engine::prefs::script_shortcuts().is_empty());
+        rig.send("ui.key", json!({"key": "M", "ctrl": true}));
+        assert!(rig.app().session.metronome && rig.app().session.project.tempo != 99.0, "Ctrl+M is still the metronome's");
+        drop(rig);
+        // A command's key kept under another name by an earlier version still runs it, and is
+        // kept in its one spelling from then on.
+        std::fs::write(dir.join("prefs.json"), br#"{"version": 3, "shortcuts": {"options.metronome": "Ctrl+Shift+KeyQ"}}"#).unwrap();
+        loopcraft_engine::prefs::reload();
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        assert_eq!(loopcraft_engine::prefs::shortcut_of("options.metronome"), "Ctrl+Shift+Q");
+        rig.send("ui.key", json!({"key": "Q", "ctrl": true, "shift": true}));
+        assert!(rig.app().session.metronome, "{}", rig.app().status);
+        rig.run("options.set", json!({"ui_scale": 1.0}));
+        let saved: Value = serde_json::from_slice(&std::fs::read(dir.join("prefs.json")).unwrap()).unwrap();
+        assert_eq!(saved["shortcuts"], json!({"options.metronome": "Ctrl+Shift+Q"}));
+        drop(rig);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each script's row in the Keyboard tab has controls of its own, whatever its name, told to
+    /// assistive technology (and agents) by the script they bind.
+    #[test]
+    fn script_rows_of_the_keyboard_tab_are_told_and_pressed_apart() {
+        use crate::rig::{Rig, sandbox};
+        let dir = sandbox("script-rows");
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        // A name may hold a dot: `Faster.reset` must not be taken for the reset button of `Faster`.
+        for name in ["Faster", "Faster.reset"] {
+            rig.run("script.save", json!({"name": name, "text": "transport.stop"}));
+        }
+        rig.run("options.shortcut", json!({"script": "Faster", "shortcut": "Ctrl+Shift+Y"}));
+        rig.run("options.keyboard", json!({}));
+        rig.click("settings.keyboard.search");
+        rig.text("Faster");
+        let shown = |rig: &mut Rig| -> Vec<(String, Value)> {
+            let widgets = rig.send("ui.widgets", json!({"prefix": "settings.keyboard.scripts."}));
+            widgets.as_array().unwrap().iter().map(|w| (w["id"].as_str().unwrap().to_string(), w["value"].clone())).collect()
+        };
+        let key = |name: &str| format!("settings.keyboard.scripts.key.{name}");
+        let reset = |name: &str| format!("settings.keyboard.scripts.reset.{name}");
+        let listed = shown(&mut rig);
+        assert!(listed.contains(&(key("Faster"), json!("Ctrl+Shift+Y"))) && listed.contains(&(key("Faster.reset"), json!("None"))), "{listed:?}");
+        assert!(listed.iter().any(|(id, _)| *id == reset("Faster")) && !listed.iter().any(|(id, _)| *id == reset("Faster.reset")), "{listed:?}");
+
+        // The cell of `Faster.reset` waits for keys; the reset of `Faster` clears `Faster` alone.
+        rig.click(&key("Faster.reset"));
+        assert!(shown(&mut rig).contains(&(key("Faster.reset"), json!("Press the keys…"))));
+        rig.key("Escape");
+        rig.click(&reset("Faster"));
+        assert_eq!(loopcraft_engine::prefs::script_shortcuts(), Default::default());
+        assert!(!shown(&mut rig).iter().any(|(id, _)| id.starts_with(&reset(""))));
+        drop(rig);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A macro recorded from clicks in the window replays on a new project to the same project.

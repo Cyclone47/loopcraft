@@ -57,6 +57,22 @@ pub fn access(app: &LoopcraftApp, ui: &Ui, id: egui::Id, tell: impl FnOnce(&mut 
     }
 }
 
+/// A group of controls as assistive technology is told of one (a channel rack row, a mixer strip, a
+/// window's page): the controls registered through the `Ui` this returns are its children in the
+/// tree, so their names say only what they are within it ("Volume" in the group "Kick, channel 1").
+/// `salt` tells it from its siblings; `name` runs only while a screen reader is listening. The
+/// group lays nothing out: `ui` goes on where it was, and automation ids are the controls' own.
+pub fn group(app: &LoopcraftApp, ui: &mut Ui, salt: egui::Id, rect: Rect, name: impl FnOnce() -> String) -> Ui {
+    let group = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect));
+    // The tree knows a `Ui` by its unique id.
+    access(app, &group, group.unique_id(), |node| {
+        node.set_role(Role::Group);
+        node.set_label(name());
+        node.set_bounds(focus::bounds(rect));
+    });
+    group
+}
+
 /// Something costly to make that the frames after this one need again (a waveform's envelope, a
 /// pattern's miniature): kept in egui's memory under `name` and `key`, and let go once a whole
 /// frame has passed without it being asked for. A key that names its source by address keeps the
@@ -167,6 +183,21 @@ pub fn menu_entry(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, l
         ui.close();
     }
     button.clicked()
+}
+
+/// A row `item` of a long list in an open menu that makes only the rows in sight
+/// (`ScrollArea::show_rows`): a [`menu_item`] whose keyboard the list moves itself
+/// ([`focus::Menu::Row`]). Lay it out under an id of the row's own (`Ui::push_id`), so that it
+/// keeps the keyboard as the list scrolls. Returns its response.
+pub fn list_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, label: &str) -> Response {
+    let row = menu_row(ui, MenuRow::new(label), Sense::click());
+    app.register_in(ui, &format!("{menu}.{item}"), row.rect);
+    access(app, ui, row.id, |node| node.set_role(Role::MenuItem));
+    app.focus.entry(&row, label, focus::Menu::Row);
+    if row.clicked() {
+        ui.close();
+    }
+    row
 }
 
 /// The entry `entry` of an open menu opens a submenu (it is what [`sub_menu`] gave back there):

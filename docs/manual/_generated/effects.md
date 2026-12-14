@@ -458,3 +458,20 @@ Plugin id `peak-controller`.
 | Mute | `mute` | Off, On |  | Off |
 
 Factory presets: Duck, Pump, Silent Key, Open Up.
+
+## Envelope Controller
+
+Plugin id `envelope-controller`.
+
+| Parameter | Id | Range | Unit | Default |
+|---|---|---|---|---|
+| Attack | `attack` | 0 to 2000 | ms | 5 |
+| Decay | `decay` | 1 to 5000 | ms | 200 |
+| Sustain | `sustain` | 0 to 1 |  | 0.5 |
+| Release | `release` | 1 to 5000 | ms | 200 |
+| Base | `base` | 0 to 1 |  | 0 |
+| Amount | `amount` | -1 to 1 |  | 1 |
+| Trigger | `trigger` | Pattern, Channel |  | Pattern |
+| Channel | `channel` | 0 to 16777216 |  | 1 |
+
+Factory presets: Filter Pluck, Chord Swell, Note Duck, Gate.

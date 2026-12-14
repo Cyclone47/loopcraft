@@ -52,7 +52,7 @@ fn the_plucked_string_plays_in_tune() {
     for (key, damp) in [(48, 0.3), (60, 0.3), (72, 0.3), (84, 0.3), (72, 0.0), (72, 1.0)] {
         let mut p = Project::default();
         let plugin = loopcraft_project::Plugin::new(loopcraft_project::PluginKind::Pluck);
-        let ch = p.add_channel(loopcraft_project::Channel { plugin, ..Default::default() });
+        let ch = p.add_channel(loopcraft_project::Channel { plugin, ..Default::default() }).unwrap();
         p.channels[ch].plugin.set(1, damp);
         let id = p.channels[ch].id;
         p.patterns[0].notes = [(id, vec![loopcraft_project::Note { key, len: PPQ * 4, ..Default::default() }])].into();

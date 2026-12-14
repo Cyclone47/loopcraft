@@ -45,6 +45,8 @@ struct Signals {
     delay: AtomicU32,
     /// The device reported an error (unplugged, taken over): the stream is as good as closed.
     failed: AtomicBool,
+    /// The renderer was retuned for the stream: until then its callbacks play silence.
+    live: AtomicBool,
 }
 
 /// The device called `name` among `devices`, if it is connected. Shared with `audio_in`.
@@ -80,9 +82,13 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     signals.delay.store((late.as_secs_f64() * rate) as u32, Ordering::Relaxed);
                 }
                 stereo.resize(out.len() / channels * 2, 0.0);
-                // Never waits: while the interface holds the renderer, the block is a fade to silence.
-                let started = std::time::Instant::now();
-                callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
+                if signals.live.load(Ordering::Acquire) {
+                    // Never waits: while the interface holds the renderer, the block is a fade to silence.
+                    let started = std::time::Instant::now();
+                    callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
+                } else {
+                    stereo.fill(0.0);
+                }
                 for (frame, s) in out.chunks_mut(channels).zip(stereo.as_chunks::<2>().0) {
                     for (c, o) in frame.iter_mut().enumerate() {
                         let v = match (channels, c) {
@@ -121,6 +127,8 @@ fn config_for(device: &cpal::Device, rate: u32) -> Result<cpal::SupportedStreamC
         .ok_or_else(|| format!("{rate} Hz is not offered"))
 }
 
+const SUPERSEDED: &str = "audio output request superseded";
+
 /// Builds and starts a stream; the renderer is told its rate before the first callback. What the
 /// rate takes (effect chains, impulse responses) is made while the renderer is not held, and what
 /// that replaces is freed likewise: the interface never waits for it.
@@ -133,7 +141,7 @@ fn start(
     cancelled: &AtomicBool,
 ) -> Result<(cpal::Stream, cpal::StreamConfig), String> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
+        return Err(SUPERSEDED.into());
     }
     let mut config = supported.config();
     if buffer != 0 {
@@ -153,16 +161,62 @@ fn start(
         cpal::SampleFormat::F64 => stream::<f64>(device, &config, r, s),
         other => Err(format!("unsupported sample format {other:?}")),
     }?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
-    }
-    let held = || renderer.lock().unwrap_or_else(PoisonError::into_inner);
-    let basis = held().basis();
-    let staged = basis.retune(config.sample_rate as f32);
-    let replaced = held().install(staged);
-    drop(replaced);
-    stream.play().map_err(|e| e.to_string())?;
+    go_live(renderer, config.sample_rate as f32, signals, cancelled, || stream.play().map_err(|e| e.to_string()))?;
     Ok((stream, config))
+}
+
+/// Starts the stream with `play`, silent, then retunes the renderer to `rate` for it and lets it
+/// sound, unless this open was superseded first: the renderer takes the rate (and plugin copies
+/// loaded for it, named the live ones) only for a stream that started and is still wanted. A
+/// superseded open's stream is dropped unplayed, and the renderer keeps the rate (and the
+/// sounding notes) of the open that replaced it.
+fn go_live(renderer: &Mutex<Renderer>, rate: f32, signals: &Signals, cancelled: &AtomicBool, play: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(SUPERSEDED.into());
+    }
+    play()?;
+    loop {
+        // Staged with the renderer let go of: loading plugins again at a new rate waits for the
+        // interface's thread, which may itself be waiting for the renderer (to call this open off).
+        let basis = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis();
+        let staged = basis.retune(rate);
+        match install_unless_cancelled(renderer, staged, signals, cancelled) {
+            Swap::Installed => return Ok(()),
+            Swap::Cancelled => return Err(SUPERSEDED.into()),
+            // Something else swapped in while the rate was staged (plugins an edit loaded, say):
+            // staged again from what the renderer has now.
+            Swap::Stale => {}
+        }
+    }
+}
+
+/// How [`install_unless_cancelled`] went.
+#[derive(Debug, PartialEq)]
+enum Swap {
+    Installed,
+    /// The open was superseded: nothing was swapped in.
+    Cancelled,
+    /// What was staged was staged from what the renderer has no longer ([`Renderer::current`]).
+    Stale,
+}
+
+/// Swaps `staged` into the renderer and lets the stream sound, unless this open was superseded
+/// or the renderer changed since it was staged. The checks and the swap share the renderer lock,
+/// so they are one step against anything else that changes the renderer.
+fn install_unless_cancelled(renderer: &Mutex<Renderer>, staged: loopcraft_audio::Staged, signals: &Signals, cancelled: &AtomicBool) -> Swap {
+    let mut held = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+    let (swap, replaced) = if cancelled.load(Ordering::Relaxed) {
+        (Swap::Cancelled, staged)
+    } else if !held.current(&staged) {
+        (Swap::Stale, staged)
+    } else {
+        let replaced = held.install(staged);
+        signals.live.store(true, Ordering::Release);
+        (Swap::Installed, replaced)
+    };
+    drop(held);
+    drop(replaced);
+    swap
 }
 
 /// Opens the output: as asked, then with the device's own settings, then the system default
@@ -174,7 +228,7 @@ fn open(
     cancelled: &AtomicBool,
 ) -> Result<(cpal::Stream, String, cpal::StreamConfig, Vec<String>), String> {
     if cancelled.load(Ordering::Relaxed) {
-        return Err("audio output request superseded".into());
+        return Err(SUPERSEDED.into());
     }
     let host = cpal::default_host();
     let chosen = named(host.output_devices().ok().into_iter().flatten(), &req.device);
@@ -186,7 +240,7 @@ fn open(
     for device in chosen.into_iter().chain(host.default_output_device()) {
         for (rate, buffer) in std::iter::once(asked).chain((asked != (0, 0)).then_some((0, 0))) {
             if cancelled.load(Ordering::Relaxed) {
-                return Err("audio output request superseded".into());
+                return Err(SUPERSEDED.into());
             }
             match config_for(&device, rate).and_then(|supported| start(&device, &supported, buffer, renderer, signals, cancelled)) {
                 Ok((stream, config)) => {
@@ -300,7 +354,12 @@ impl AudioHost {
         if let Some(pending) = self.pending.take() {
             // Do not join: a backend blocked in `snd_pcm_open` / PulseAudio connection must not
             // freeze a settings change or app exit. The thread checks `cancelled` if it unblocks.
+            // Under the renderer lock, so an open that is between its check and its install
+            // either sees this flag or installed before it: a superseded open never retunes the
+            // renderer after the fact.
+            let held = self.renderer.lock().unwrap_or_else(PoisonError::into_inner);
             pending.cancelled.store(true, Ordering::Relaxed);
+            drop(held);
             drop(pending.stop);
             drop(pending.ready);
             drop(pending.thread);
@@ -429,6 +488,194 @@ mod tests {
             "Speakers\n48000 Hz, 2 ch\nInstead of what was asked: 'DAC' is not connected"
         );
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
+    }
+
+    fn renderer_at(rate: f32) -> Mutex<Renderer> {
+        Mutex::new(Renderer::new(Arc::new(loopcraft_project::Project::default()), Arc::new(loopcraft_audio::SampleBank::new()), rate))
+    }
+
+    fn rate_of(renderer: &Mutex<Renderer>) -> f32 {
+        renderer.lock().unwrap_or_else(PoisonError::into_inner).sample_rate()
+    }
+
+    #[test]
+    fn a_superseded_open_never_retunes_the_renderer() {
+        let (renderer, signals) = (renderer_at(32000.0), Signals::default());
+        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(install_unless_cancelled(&renderer, staged, &signals, &cancelled), Swap::Cancelled, "a superseded open must not install");
+        assert_eq!(rate_of(&renderer), 32000.0, "a superseded open retuned the renderer");
+        assert!(!signals.live.load(Ordering::Relaxed));
+
+        // The open that is still wanted does install its rate.
+        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
+        assert_eq!(install_unless_cancelled(&renderer, staged, &signals, &AtomicBool::new(false)), Swap::Installed);
+        assert_eq!(rate_of(&renderer), 48000.0);
+        assert!(signals.live.load(Ordering::Relaxed));
+    }
+
+    /// A stand-in installed effect as many frames late as its rate in kHz.
+    struct Rated(f32);
+
+    impl loopcraft_audio::hosted::Plugin for Rated {
+        fn process(&mut self, _: &[loopcraft_audio::hosted::Note], _: &loopcraft_audio::hosted::Transport, _: &mut [f32], _: &mut [f32]) {}
+
+        fn latency(&self) -> usize {
+            (self.0 / 1000.0) as usize
+        }
+    }
+
+    struct Stand;
+
+    impl loopcraft_audio::hosted::Loader for Stand {
+        fn load(&self, entry: &Hosted, _: &[u8], rate: f32, _: usize) -> Result<Box<dyn loopcraft_audio::hosted::Plugin>, String> {
+            match entry.id.as_str() {
+                "rated" => Ok(Box::new(Rated(rate))),
+                "probe" => {
+                    // As a plugin host waits for the interface's thread: here another thread that
+                    // takes the renderer, and is waited for a while.
+                    let renderer = PROBED.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                    if let Some(renderer) = renderer {
+                        let (took, taken) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let held = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+                            let _ = took.send(());
+                            drop(held);
+                        });
+                        let free = taken.recv_timeout(Duration::from_secs(2)).is_ok();
+                        PROBES.lock().unwrap_or_else(PoisonError::into_inner).push((rate, free));
+                    }
+                    Ok(Box::new(Rated(rate)))
+                }
+                _ => Err(format!("no plugin {}", entry.id)),
+            }
+        }
+    }
+
+    /// The renderer the stand-in "probe" takes as it loads, and at each load its rate and whether
+    /// the renderer could be taken meanwhile.
+    static PROBED: Mutex<Option<Arc<Mutex<Renderer>>>> = Mutex::new(None);
+    static PROBES: Mutex<Vec<(f32, bool)>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn the_renderer_is_free_while_plugins_are_loaded_again_for_a_device() {
+        loopcraft_audio::hosted::set_loader(Box::new(Stand));
+        let mut p = Project::default();
+        let plugin = Plugin::of_hosted(Hosted { id: "probe".into(), uid: 6, ..Hosted::default() }, false);
+        p.mixer[0].effects.push(EffectSlot { plugin, ..EffectSlot::default() });
+        let renderer = Arc::new(Mutex::new(Renderer::new(Arc::new(p), Arc::new(loopcraft_audio::SampleBank::new()), 44100.0)));
+        *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = Some(renderer.clone());
+        let signals = Signals::default();
+        assert_eq!(go_live(&renderer, 48000.0, &signals, &AtomicBool::new(false), || Ok(())), Ok(()));
+        *PROBED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let probes = PROBES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(
+            probes.iter().filter(|(rate, _)| *rate == 48000.0).collect::<Vec<_>>(),
+            [&(48000.0, true)],
+            "the plugin was loaded again with the renderer held"
+        );
+        assert_eq!(rate_of(&renderer), 48000.0);
+        assert!(signals.live.load(Ordering::Relaxed));
+    }
+
+    use loopcraft_project::{EffectSlot, Hosted, Plugin, Project};
+
+    /// A project whose master holds the stand-in effect `uid` (when `enabled`).
+    fn rated(uid: u64, enabled: bool) -> Arc<Project> {
+        loopcraft_audio::hosted::set_loader(Box::new(Stand));
+        let mut p = Project::default();
+        let plugin = Plugin::of_hosted(Hosted { id: "rated".into(), uid, ..Hosted::default() }, false);
+        p.mixer[0].effects.push(EffectSlot { plugin, enabled, ..EffectSlot::default() });
+        Arc::new(p)
+    }
+
+    fn rated_renderer(uid: u64) -> Mutex<Renderer> {
+        Mutex::new(Renderer::new(rated(uid, true), Arc::new(loopcraft_audio::SampleBank::new()), 44100.0))
+    }
+
+    fn latency_of(renderer: &Mutex<Renderer>) -> usize {
+        renderer.lock().unwrap_or_else(PoisonError::into_inner).latency()
+    }
+
+    #[test]
+    fn a_stream_that_does_not_start_leaves_the_renderer_and_its_plugins_as_they_were() {
+        let (renderer, signals) = (rated_renderer(1), Signals::default());
+        let hosts = renderer.lock().unwrap_or_else(PoisonError::into_inner).hosts();
+        assert_eq!(latency_of(&renderer), 44);
+        let failed = go_live(&renderer, 48000.0, &signals, &AtomicBool::new(false), || Err("device busy".into()));
+        assert_eq!(failed, Err("device busy".into()));
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(r.sample_rate() == 44100.0 && r.latency() == 44 && Arc::ptr_eq(&r.hosts(), &hosts));
+        assert!(!signals.live.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_open_called_off_as_its_stream_starts_leaves_the_renderer_and_its_plugins_as_they_were() {
+        let (renderer, signals, cancelled) = (rated_renderer(2), Signals::default(), AtomicBool::new(false));
+        let hosts = renderer.lock().unwrap_or_else(PoisonError::into_inner).hosts();
+        let started = go_live(&renderer, 48000.0, &signals, &cancelled, || {
+            cancelled.store(true, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(started, Err(SUPERSEDED.into()));
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(r.sample_rate() == 44100.0 && r.latency() == 44 && Arc::ptr_eq(&r.hosts(), &hosts));
+        assert!(!signals.live.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_open_that_starts_retunes_the_renderer_and_its_plugins_then_sounds() {
+        let (renderer, signals) = (rated_renderer(3), Signals::default());
+        assert_eq!(go_live(&renderer, 48000.0, &signals, &AtomicBool::new(false), || Ok(())), Ok(()));
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(r.sample_rate() == 48000.0 && r.latency() == 48 && r.hosts().rate() == 48000.0);
+        assert!(signals.live.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_retune_staged_before_a_plugin_edit_landed_is_staged_again() {
+        let (renderer, signals, cancelled) = (rated_renderer(4), Signals::default(), AtomicBool::new(false));
+        let staged = renderer.lock().unwrap_or_else(PoisonError::into_inner).basis().retune(48000.0);
+        // Meanwhile an edit adds a plugin, and the worker finishes loading it.
+        let mut edited = (*rated(4, true)).clone();
+        edited.mixer[0]
+            .effects
+            .push(EffectSlot { plugin: Plugin::of_hosted(Hosted { id: "rated".into(), uid: 5, ..Hosted::default() }, false), ..EffectSlot::default() });
+        let edited = Arc::new(edited);
+        {
+            let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+            let loaded = Arc::new(loopcraft_audio::Hosts::build(&edited, 44100.0, &r.hosts()));
+            let staged = r.basis().stage_hosted(edited.clone(), loaded);
+            drop(r.install(staged));
+        }
+        // What was staged before is not swapped in over it...
+        assert_eq!(install_unless_cancelled(&renderer, staged, &signals, &cancelled), Swap::Stale);
+        assert!(renderer.lock().unwrap_or_else(PoisonError::into_inner).hosts().get(5).is_some());
+        // ...it is staged again, for the project with the plugin added.
+        assert_eq!(go_live(&renderer, 48000.0, &signals, &cancelled, || Ok(())), Ok(()));
+        let r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(r.hosts().fits(&edited, 48000.0) && Arc::ptr_eq(&r.project(), &edited));
+        // Both effects sit on the master one after the other: their delays add up.
+        assert_eq!(r.latency(), 96);
+    }
+
+    #[test]
+    fn cancelling_a_pending_open_sets_its_flag() {
+        let (stop_tx, _stop_rx) = mpsc::channel();
+        let (_ready_tx, ready_rx) = mpsc::channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut host = AudioHost::new(Arc::new(renderer_at(48000.0)), Arc::new(Mutex::new(String::new())));
+        host.pending = Some(Pending {
+            request: Request::default(),
+            signals: Arc::new(Signals::default()),
+            cancelled: cancelled.clone(),
+            stop: stop_tx,
+            ready: ready_rx,
+            thread: std::thread::spawn(|| {}),
+        });
+        host.cancel_pending();
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(host.pending.is_none());
     }
 
     #[test]

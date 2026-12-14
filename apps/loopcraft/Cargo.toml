@@ -36,6 +36,11 @@ log = { workspace = true }
 [target.'cfg(not(target_os = "freebsd"))'.dependencies]
 midir = { workspace = true }
 
+# The system's contrast theme, text size and animation effects (UI.ViewManagement), which
+# interface scale, high contrast and reduce motion follow. Already in the tree through midir.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["UI_ViewManagement"] }
+
 [build-dependencies]
 # Icon + VERSIONINFO for loopcraft.exe; build.rs only uses it when targeting Windows.
 winresource = "0.1"

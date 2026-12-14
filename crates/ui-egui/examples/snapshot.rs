@@ -94,7 +94,7 @@ fn run() -> Result<(), String> {
             return snap(&mut harness, params["path"].as_str().unwrap_or("snap.png"));
         }
         let (reply, replies) = mpsc::channel();
-        tx.send(ControlRequest { method: method.clone(), params, reply }).map_err(|e| e.to_string())?;
+        tx.send(ControlRequest::new(method.clone(), params, reply)).map_err(|e| e.to_string())?;
         settle(&mut harness);
         println!("{}", json!({"method": method, "reply": replies.try_recv().unwrap_or(json!({"ok": false, "error": "no reply"}))}));
         Ok(())

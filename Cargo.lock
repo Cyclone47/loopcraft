@@ -939,7 +939,7 @@ dependencies = [
 [[package]]
 name = "craft-update"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=6ac2a6a34ae83fc0f0bfb25a569ba6388b72266a#6ac2a6a34ae83fc0f0bfb25a569ba6388b72266a"
+source = "git+https://github.com/storytold/craft-libs?rev=19c7739dcc45458722cb2c3767f0cf9ea3f9e568#19c7739dcc45458722cb2c3767f0cf9ea3f9e568"
 dependencies = [
  "chrono",
  "dunce",
@@ -2298,6 +2298,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "serde_json",
+ "windows",
  "winresource",
 ]
 
@@ -2369,6 +2370,7 @@ version = "0.1.1"
 dependencies = [
  "cc",
  "clap-sys",
+ "libc",
  "libloading 0.8.9",
  "log",
  "loopcraft-audio",
@@ -2407,6 +2409,7 @@ dependencies = [
  "loopcraft-engine",
  "loopcraft-midi",
  "loopcraft-project",
+ "serde",
  "serde_json",
 ]
 

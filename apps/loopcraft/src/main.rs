@@ -27,6 +27,7 @@ mod midi_in;
 mod midi_out;
 mod plugins;
 mod profile_root;
+mod system_settings;
 
 /// Whether LoopCraft draws its own title bar and window buttons: always on Windows, never on macOS
 /// (the system's traffic lights and title bar stay). On Linux and the BSDs the suite's shared rule
@@ -79,19 +80,10 @@ fn serve_connection(stream: TcpStream, requests: Sender<ControlRequest>, ctx: eg
         }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(message) => {
-                let (tx, rx) = mpsc::channel();
-                let request = ControlRequest {
-                    method: message["method"].as_str().unwrap_or_default().to_string(),
-                    params: message.get("params").cloned().unwrap_or(json!({})),
-                    reply: tx,
-                };
-                let answered = requests.send(request).is_ok();
-                ctx.request_repaint();
-                let mut reply = if answered {
-                    rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap_or_else(|_| json!({"ok": false, "error": "the app did not answer within 30 s"}))
-                } else {
-                    json!({"ok": false, "error": "the app is shutting down"})
-                };
+                let method = message["method"].as_str().unwrap_or_default();
+                let params = message.get("params").cloned().unwrap_or(json!({}));
+                // Fails fast, with the reason, while the window isn't being drawn.
+                let mut reply = loopcraft_ui_egui::ask(&requests, method, params, || ctx.request_repaint());
                 reply["id"] = message.get("id").cloned().unwrap_or(Value::Null);
                 reply
             }
@@ -153,10 +145,21 @@ fn main() -> eframe::Result {
         }
         std::process::exit(i32::from(failed));
     }
+    let interactive = launch_profile::is_interactive(&argv);
     let launch = match launch_profile::prepare_launch(build_flavor::COMPILED, argv) {
         Ok(launch) => launch,
         Err(error) => {
             eprintln!("LoopCraft launch profile: {error}");
+            // The release build has no console on Windows: without a message box it would just vanish.
+            // A plugin scan started by the app itself must not wait on a box nobody asked for.
+            if interactive {
+                rfd::MessageDialog::new()
+                    .set_level(rfd::MessageLevel::Error)
+                    .set_title("LoopCraft cannot start")
+                    .set_description(launch_profile::failure_message(&error))
+                    .set_buttons(rfd::MessageButtons::Ok)
+                    .show();
+            }
             std::process::exit(1);
         }
     };
@@ -237,10 +240,12 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let wake_in = cc.egui_ctx.clone();
             let wake_out = cc.egui_ctx.clone();
+            let display = raw_window_handle::HasDisplayHandle::display_handle(cc).ok().map(|handle| handle.as_raw());
             let mut app = LoopcraftApp::new(session)
                 .with_file_picker(Box::new(pick_file))
                 .with_audio_recorder(Box::new(audio_in::CpalIn::new(input).with_waker(move || wake_in.request_repaint())))
                 .with_audio_settings(Box::new(audio.with_waker(move || wake_out.request_repaint())))
+                .with_system_settings(Box::new(system_settings::SystemSettings::new(cc.egui_ctx.clone(), display)))
                 .with_context(&cc.egui_ctx)
                 .with_plugin_host(Box::new(plugins::Plugins))
                 .with_recovery();

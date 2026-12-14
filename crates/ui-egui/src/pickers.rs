@@ -8,7 +8,7 @@
 //! `loopcraft_engine::views`); nothing here keeps state of its own.
 
 use egui::{Align2, Color32, Rect, Sense, Ui, pos2, vec2};
-use loopcraft_engine::views::{self, Arrange, Picker, Tools};
+use loopcraft_engine::views::{self, Arrange, PickFor, Picker, Tools};
 use loopcraft_project::PluginKind;
 use serde_json::{Value, json};
 
@@ -340,11 +340,13 @@ fn overlay(app: &mut LoopcraftApp, ctx: &egui::Context) {
     });
     if close {
         app.session.view.tools.picker = None;
+        app.session.view.tools.pick_for = None;
     }
 }
 
 /// Every instrument and effect on offer as a key, by category, the favourites first, then the
-/// plugins installed on the computer. Returns the command that adds the one clicked.
+/// plugins installed on the computer. Returns the command that adds the one clicked. Opened for
+/// a rack row ([`PickFor`]), it offers the instruments alone, to insert there or replace its own.
 fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Option<(&'static str, Value)> {
     let track = mixer::insert_name(&app.session, app.session.insert);
     let columns = (((area.width() - 10.0 + GAP) / (CELL.x + GAP)) as usize).max(1);
@@ -356,28 +358,59 @@ fn plugins(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, query: &str) -> Opti
     // The installed plugins on offer, the favourites first, each with its place in the full list.
     let installed = loopcraft_engine::hosting::offered();
     let insert = app.session.insert;
+    let pick_for = app.session.view.tools.pick_for;
+    let channel_name = |i: usize| app.session.project.channels.get(i).map(|ch| ch.name.clone()).unwrap_or_default();
+    // What an instrument is added with, and what its key says: a new channel at the end, at the
+    // row the picker was opened for, or in place of that channel's instrument.
+    let instrument_hint = match pick_for {
+        None => "as a channel".to_string(),
+        Some(PickFor::Insert(at)) => format!("as a channel at row {}", at + 1),
+        Some(PickFor::Replace(i)) => format!("in place of {}'s instrument", channel_name(i)),
+    };
+    // `replace_key`: what the command names the channel to replace by (`channel.replace` its
+    // `channel`, `plugin.addInstalled` its `replace`).
+    let with = |mut params: Value, replace_key: &str| {
+        match pick_for {
+            Some(PickFor::Insert(at)) => params["at"] = json!(at),
+            Some(PickFor::Replace(i)) => params[replace_key] = json!(i),
+            None => {}
+        }
+        params
+    };
     // Each section: its title, its lamp, and its keys (automation id, label, hint, command and what it is given).
     type Key = (String, String, String, &'static str, Value);
     let mut sections: Vec<(&str, Color32, Vec<Key>)> = Vec::new();
-    for (title, generators, command, lamp) in [("Instruments", true, "channel.add", t::LED()), ("Effects", false, "mixer.addEffect", t::ACCENT())] {
+    let add = if matches!(pick_for, Some(PickFor::Replace(_))) { "channel.replace" } else { "channel.add" };
+    for (title, generators, command, lamp) in [("Instruments", true, add, t::LED()), ("Effects", false, "mixer.addEffect", t::ACCENT())] {
+        if !generators && pick_for.is_some() {
+            continue;
+        }
         let keys = offered.iter().filter(|k| k.is_generator() == generators && k.label().to_lowercase().contains(query)).map(|kind| {
-            let hint =
-                if generators { format!("Add {} as a channel", kind.label()) } else { format!("Add {} to the selected mixer track ({track})", kind.label()) };
-            (format!("picker.plugin.{}", kind.id()), workspace::kind_label(*kind).into_owned(), hint, command, json!({"kind": kind.id()}))
+            let hint = if generators {
+                format!("Add {} {instrument_hint}", kind.label())
+            } else {
+                format!("Add {} to the selected mixer track ({track})", kind.label())
+            };
+            let params = if generators { with(json!({"kind": kind.id()}), "channel") } else { json!({"kind": kind.id()}) };
+            (format!("picker.plugin.{}", kind.id()), workspace::kind_label(*kind).into_owned(), hint, command, params)
         });
         sections.push((title, lamp, keys.collect()));
     }
     for (title, instruments, lamp) in [("Installed instruments", true, t::LED()), ("Installed effects", false, t::ACCENT())] {
+        if !instruments && pick_for.is_some() {
+            continue;
+        }
         let keys =
             installed.iter().filter(|(_, f)| f.instrument == instruments && (f.name.to_lowercase().contains(query) || f.vendor.to_lowercase().contains(query)));
         let keys = keys.map(|&(n, ref f)| {
             let made = if f.vendor.is_empty() { String::new() } else { format!(" by {}", f.vendor) };
             let hint = if instruments {
-                format!("Add {}{made} ({}) as a channel", f.name, f.format.label())
+                format!("Add {}{made} ({}) {instrument_hint}", f.name, f.format.label())
             } else {
                 format!("Add {}{made} ({}) to the selected mixer track ({track})", f.name, f.format.label())
             };
-            (format!("picker.installed.{n}"), f.name.clone(), hint, "plugin.addInstalled", json!({"plugin": n, "insert": insert}))
+            let params = if instruments { with(json!({"plugin": n}), "replace") } else { json!({"plugin": n, "insert": insert}) };
+            (format!("picker.installed.{n}"), f.name.clone(), hint, "plugin.addInstalled", params)
         });
         sections.push((title, lamp, keys.collect()));
     }
@@ -561,6 +594,30 @@ mod tests {
         let button = h.state().last_widgets.iter().find(|(id, _)| id.starts_with("plugin.") && id.ends_with(".editor")).map(|(id, _)| id.clone()).unwrap();
         click(&mut h, &button);
         assert!(h.state().status.contains("not loaded"), "{}", h.state().status);
+    }
+
+    #[test]
+    fn the_picker_opened_for_a_rack_row_inserts_there_or_replaces_its_instrument_and_shows_its_editor() {
+        let mut h = harness();
+        let (channels, id) = (h.state().session.project.channels.len(), h.state().session.project.channels[1].id);
+        run(&mut h, "view.pluginPicker", json!({"open": true, "replace": 1, "search": "pluck"}));
+        let offered = |h: &egui_kittest::Harness<'_, LoopcraftApp>, key: &str| h.state().last_widgets.iter().any(|(w, _)| w == key);
+        assert!(offered(&h, "picker.plugin.pluck") && !offered(&h, "picker.plugin.delay"), "instruments alone");
+        click(&mut h, "picker.plugin.pluck");
+        h.run_steps(3);
+        let state = h.state();
+        let ch = &state.session.project.channels[1];
+        assert_eq!((state.session.project.channels.len(), ch.id, ch.plugin.kind, state.session.view.tools.pick_for), (channels, id, PluginKind::Pluck, None));
+        assert_eq!(state.plugin_windows, [PluginTarget::Channel(id)], "the new instrument's editor opened");
+        // An instrument of another kind in its place: the editor stays open, on the new one.
+        h.state_mut().exec("channel.replace", json!({"channel": 1, "kind": "triple-osc"}));
+        h.run_steps(3);
+        assert_eq!(h.state().plugin_windows, [PluginTarget::Channel(id)]);
+
+        run(&mut h, "view.pluginPicker", json!({"open": true, "at": 2, "search": "pluck"}));
+        click(&mut h, "picker.plugin.pluck");
+        let session = &h.state().session;
+        assert_eq!((session.project.channels.len(), session.project.channels[2].plugin.kind, session.channel), (channels + 1, PluginKind::Pluck, 2));
     }
 
     #[test]

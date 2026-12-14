@@ -1,7 +1,7 @@
 # Piano roll
 
 What you can do here: write and edit the notes of one channel in one pattern, with six tools, chord
-stamps, a scale to snap to, a menu of note tools and a lane for velocity, pan and fine pitch.
+stamps, a scale to snap to, a menu of note tools and a lane for velocity, pan, fine pitch and the filter.
 
 Open it with <kbd>F7</kbd>, with **Piano roll** in a channel's menu in the rack, or by clicking a
 channel's note miniature. It edits the selected channel in the selected pattern.
@@ -99,27 +99,73 @@ and has **Apply** (<kbd>Enter</kbd>) and **Close** (<kbd>Esc</kbd>). Apply is on
 ## Note properties
 
 Double-click or <kbd>Alt</kbd>+click a note, or choose **Tools ▸ Properties…**, for its velocity, pan, fine pitch in
-cents, start and length in ticks, and its mute and slide switches. With several notes selected the
+cents, filter cutoff and resonance, start and length in ticks, and its mute and slide switches. With several notes selected the
 dialog changes them all by the amounts you set.
+
+A note's **Filter cutoff** and **Resonance** run from -1 to 1 and are added to the instrument's own
+cutoff and resonance knobs as the note starts: -0.5 closes the filter half the knob's travel for that
+note alone, 0 leaves it as the knob is. They work on the instruments with a filter (Sampler with its
+filter on, Triple Osc, Bass Line, SuperSaw, Wavetable); every other instrument ignores them.
 
 ![The note properties dialog for one note](images/piano-roll-properties.png)
 
 ## The event lane
 
 The strip under the grid shows one stem per note. Drag a stem's handle up or down. The button at its
-left chooses what the stems show (**Velocity**, **Pan** or **Fine pitch**) and offers **LFO…** and
+left chooses what the stems show (**Velocity**, **Pan**, **Fine pitch**, **Filter cutoff** or
+**Resonance**) and offers **LFO…** and
 **Scale levels…** to shape them across many notes.
 
 Notes are shaded by velocity; **View ▸ Velocity shading** switches that off.
+
+## From the browser
+
+Drag a MIDI file or a pattern out of the [browser](browser.md) onto the grid. A line marks the snap
+line at or before the pointer (hold <kbd>Alt</kbd> to place freely), and the notes go into the
+pattern shown, for the channel shown, starting there:
+
+- **A MIDI file:** its notes. A file that splits into more than one import part (by default one
+  part per MIDI channel for a format 0 file, one per track for the other formats) opens the
+  [import dialog](files.md) set to **Into pattern**, to take one part or all of them; a file of
+  one part goes straight in.
+- **A pattern:** the notes that pattern holds for the channel shown, its start on the line. A
+  pattern with no notes for the channel cannot be dropped.
+
+Anything else shows no drop. Each drop is one step to undo.
 
 ## From the keyboard
 
 With the keyboard on the grid (<kbd>Tab</kbd> to it, or <kbd>Ctrl</kbd>+<kbd>F6</kbd> to the piano
 roll and <kbd>Tab</kbd> on), a cursor a snap step wide stands on one key. The arrows move it
-(<kbd>Ctrl</kbd>: a bar, an octave), <kbd>Enter</kbd> or <kbd>Insert</kbd> writes a note there as
-long as the last one drawn, <kbd>Delete</kbd> removes the note under it, <kbd>Shift</kbd>+arrows
-select, <kbd>Alt</kbd>+arrows move the selection and <kbd>+</kbd> and <kbd>−</kbd> make it longer
-or shorter. The full table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
+(<kbd>Ctrl</kbd>: a bar, an octave) and <kbd>Shift</kbd>+arrows select. The editing keys act on
+the selection, or else on the note under the cursor (where notes on that key overlap, the one that
+started last):
+
+| Key | Command | What it does |
+|---|---|---|
+| <kbd>Insert</kbd> | Add note at cursor (`pianoRoll.addNote`) | Writes a note at the cursor, as long as the last one drawn, and selects it until the cursor moves |
+| <kbd>Enter</kbd> | Select note at cursor (`pianoRoll.selectNote`) | Selects the note under the cursor; where there is none, writes one |
+| <kbd>Alt</kbd>+<kbd>←</kbd> <kbd>→</kbd> | Move notes left, right (`pianoRoll.moveLeft`, `pianoRoll.moveRight`) | A snap step earlier or later, the cursor going along; with <kbd>Ctrl</kbd> as well, a bar |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> <kbd>↓</kbd> | Move notes up, down (`pianoRoll.moveUp`, `pianoRoll.moveDown`) | A semitone; with <kbd>Ctrl</kbd> as well, an octave |
+| <kbd>=</kbd> (or <kbd>+</kbd>) | Lengthen notes (`pianoRoll.lengthen`) | A snap step longer; with no note there, the next note drawn is |
+| <kbd>−</kbd> | Shorten notes (`pianoRoll.shorten`) | A snap step shorter, down to one step |
+| <kbd>Delete</kbd> (or <kbd>Backspace</kbd>) | Delete notes at cursor (`pianoRoll.deleteNotes`) | Removes them |
+
+Each is a command of its own, an undo step each, and can be rebound in **Options ▸ Keyboard
+shortcuts** (the second keys in brackets work while the command keeps its own key). These keys
+are the grid's: they run only while it has the keyboard, and a key given to one of them is taken
+from no command elsewhere. <kbd>Tab</kbd>, <kbd>Shift</kbd>+<kbd>Tab</kbd> and <kbd>Esc</kbd>
+cannot be given to them: they take the keyboard off the grid. A key given to one of them that
+was another's second key (a move with <kbd>Ctrl</kbd>, <kbd>+</kbd>, <kbd>Backspace</kbd>) runs
+the new command there from then on, and the shortcut editor says so. (In the editor, bare
+<kbd>Backspace</kbd> and <kbd>Delete</kbd> clear the shortcut being edited, as for every command:
+to give one of them to another grid command, run the `options.shortcut` command from a script,
+the command line or an agent, with `{"command": "pianoRoll.shorten", "shortcut": "Backspace"}`;
+see [Agents](agents.md).) A move that would take a
+note off the grid moves none of them. What
+each key did is said with the cursor's place ("Note added. C5, bar 1 beat 1, on a note 2 steps
+long"), so a screen reader speaks it. The rest is under
+[Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits
 
@@ -127,5 +173,4 @@ or shorter. The full table is under [Keyboard and screen readers](interface.md#k
 - The keyboard's cursor writes plain notes: stamps, the scale snap, velocity and the event lane
   are the pointer's.
 - Arpeggiate works on chords; on single notes it changes nothing.
-- No per-note filter or release settings.
-- Nothing can be dropped onto the piano roll from the browser.
+- No per-note release settings. Per-note filter settings are not written to exported MIDI files.

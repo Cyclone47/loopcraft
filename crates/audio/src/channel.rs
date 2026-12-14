@@ -9,7 +9,7 @@ use loopcraft_project::{Channel, STEP, Tick, division};
 /// The most notes one note becomes: steps of an arpeggio times echoes, over all layered channels.
 pub const MAX_EVENTS: usize = 128;
 /// How deep layers nest.
-const MAX_DEPTH: usize = 8;
+pub(crate) const MAX_DEPTH: usize = 8;
 
 /// A note as its channel is given it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -19,10 +19,35 @@ pub struct Played {
     pub pan: f32,
     /// Semitones off the key.
     pub fine: f32,
+    /// What the note adds to its instrument's filter cutoff and resonance ([`loopcraft_project::Note::cutoff`]).
+    pub cutoff: f32,
+    pub resonance: f32,
     /// Ticks; infinite for a key that is held down.
     pub len: f64,
     /// What a random arpeggio is drawn from: the same note makes the same arpeggio every time.
     pub seed: u32,
+}
+
+/// A key of the chord an arpeggio runs over, with the filter shifts of the note written on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tone {
+    pub key: u8,
+    pub cutoff: f32,
+    pub resonance: f32,
+}
+
+impl Tone {
+    /// `key` with its filter left as the instrument has it.
+    pub fn of(key: u8) -> Tone {
+        Tone { key, cutoff: 0.0, resonance: 0.0 }
+    }
+
+    /// Puts `chord` in order, lowest key first, one tone a key: of two notes on one key, the
+    /// one with the lower cutoff, then resonance. Sorted in place, so nothing is allocated.
+    pub fn order(chord: &mut Vec<Tone>) {
+        chord.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.cutoff.total_cmp(&b.cutoff)).then(a.resonance.total_cmp(&b.resonance)));
+        chord.dedup_by_key(|tone| tone.key);
+    }
 }
 
 /// A note for an instrument to play.
@@ -36,6 +61,8 @@ pub struct Event {
     pub vel: f32,
     pub pan: f32,
     pub fine: f32,
+    pub cutoff: f32,
+    pub resonance: f32,
     pub len: f64,
 }
 
@@ -71,14 +98,14 @@ pub fn cuts(channels: &[Channel], by: usize, of: usize) -> bool {
 }
 
 /// Adds to `out` (up to [`MAX_EVENTS`] in all) what `note` becomes on `channel`: transposed,
-/// arpeggiated over `chord` (the keys played together with it, lowest first; empty for the note
-/// alone) and echoed as the channel's settings say, and the same again on every channel layered
+/// arpeggiated over `chord` (the keys played together with it, lowest first, each with the filter
+/// shifts of the note written on it; empty for the note alone) and echoed as the channel's settings say, and the same again on every channel layered
 /// under it. Nothing is allocated while `out` has room for [`MAX_EVENTS`].
-pub fn expand(channels: &[Channel], channel: usize, note: &Played, chord: &[u8], out: &mut Vec<Event>) {
+pub fn expand(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
     walk(channels, channel, note, chord, out, &mut [usize::MAX; MAX_DEPTH], 0);
 }
 
-fn walk(channels: &[Channel], channel: usize, note: &Played, chord: &[u8], out: &mut Vec<Event>, path: &mut [usize; MAX_DEPTH], depth: usize) {
+fn walk(channels: &[Channel], channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>, path: &mut [usize; MAX_DEPTH], depth: usize) {
     let Some(ch) = channels.get(channel) else { return };
     // A channel layered under itself (only a hand-edited file has one) plays once.
     if path.iter().take(depth).any(|c| *c == channel) {
@@ -105,7 +132,7 @@ fn hash(mut x: u32) -> u32 {
 }
 
 /// What the channel's own instrument plays of `note`.
-fn own(ch: &Channel, channel: usize, note: &Played, chord: &[u8], out: &mut Vec<Event>) {
+fn own(ch: &Channel, channel: usize, note: &Played, chord: &[Tone], out: &mut Vec<Event>) {
     let s = &ch.settings;
     if note.key < s.key_low() || note.key > s.key_high() {
         return;
@@ -116,7 +143,7 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[u8], out: &mut Vec<
     let len = note.len * f64::from(s.gate());
     let (echoes, echo_time) = (i32::from(s.echoes()), f64::from(division(s.echo_time())));
     // The note at `at` and its echoes, each softer, further up or down and on the other side.
-    let mut emit = |at: f64, key: i32, len: f64| {
+    let mut emit = |at: f64, key: i32, len: f64, (cutoff, resonance): (f32, f32)| {
         for e in 0..=echoes {
             let key = u8::try_from(key + i32::from(s.coarse()) + e * i32::from(s.echo_pitch())).ok().filter(|key| *key < 128);
             let (Some(key), true) = (key, out.len() < MAX_EVENTS) else { continue };
@@ -128,15 +155,17 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[u8], out: &mut Vec<
                 vel: vel * s.echo_feedback().powi(e),
                 pan: (note.pan + side).clamp(-1.0, 1.0),
                 fine,
+                cutoff,
+                resonance,
                 len,
             });
         }
     };
     let mode = s.arp();
     if mode == 0 {
-        return emit(0.0, i32::from(note.key), len);
+        return emit(0.0, i32::from(note.key), len, (note.cutoff, note.resonance));
     }
-    let alone = [note.key];
+    let alone = [Tone { key: note.key, cutoff: note.cutoff, resonance: note.resonance }];
     let keys = if chord.is_empty() { &alone[..] } else { chord };
     // The tones: the chord, octave after octave.
     let tones = keys.len() * usize::from(s.arp_range());
@@ -156,8 +185,9 @@ fn own(ch: &Channel, channel: usize, note: &Played, chord: &[u8], out: &mut Vec<
             }
             _ => hash(note.seed ^ hash(turn as u32)) as usize % tones,
         };
-        let Some(key) = keys.get(tone % keys.len()) else { continue };
+        let Some(played) = keys.get(tone % keys.len()) else { continue };
         let at = i as f64 * rate;
-        emit(at, i32::from(*key) + 12 * (tone / keys.len()) as i32, (rate * f64::from(s.arp_gate())).min(span - at));
+        let len = (rate * f64::from(s.arp_gate())).min(span - at);
+        emit(at, i32::from(played.key) + 12 * (tone / keys.len()) as i32, len, (played.cutoff, played.resonance));
     }
 }

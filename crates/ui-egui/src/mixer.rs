@@ -85,11 +85,6 @@ fn db(gain: f32) -> String {
     if gain < 1e-4 { "-inf".to_string() } else { format!("{:+.1}", 20.0 * gain.log10()) }
 }
 
-/// To a screen reader every control of a strip leads with the track's name: `Insert 3, volume`.
-fn named(app: &LoopcraftApp, i: usize, what: &str) -> String {
-    format!("{}, {what}", insert_name(&app.session, i))
-}
-
 /// A pan position (-1 to 1) as a screen reader says it: `30% left`.
 pub(crate) fn pan_reading(pan: f32) -> String {
     match (pan * 100.0).round() as i32 {
@@ -169,6 +164,7 @@ fn grid() -> egui::Id {
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
+    app.mixer_under_drag(ui.layer_id());
     let p = ui.painter().clone();
     p.rect_filled(rect, 0.0, t::MIXER());
     let (strips, fx) = rect.split_left_right_at_x(rect.right() - FX_W);
@@ -201,7 +197,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     for i in 1..count {
         let strip_rect = Rect::from_min_size(pos2(left_of(i), lane.top()), vec2(m.strip, lane.height()));
         if lane_ui.is_rect_visible(strip_rect) {
-            strip(app, &lane_ui, i, strip_rect, &m);
+            strip(app, &mut lane_ui, i, strip_rect, &m);
         }
     }
     // Where a cable meets strip `i`, and whether that strip is in sight.
@@ -219,9 +215,13 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     effects(app, ui, fx);
 }
 
-fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
+fn strip(app: &mut LoopcraftApp, ui: &mut Ui, i: usize, rect: Rect, m: &Metrics) {
     let project = app.session.project.clone();
     let Some(ins) = project.mixer.get(i) else { return };
+    // To a screen reader a strip is a group named by its track, and its controls are named by
+    // what they are within it: `Volume` in `Insert 3`.
+    let strip_ui = widgets::group(app, ui, egui::Id::new(("mixer.strip", i)), rect, || insert_name(&app.session, i));
+    let ui = &strip_ui;
     let p = ui.painter().clone();
     let selected = app.session.insert == i;
     let id = |what: &str| format!("mixer.{i}.{what}");
@@ -240,7 +240,7 @@ fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
     );
     app.focus.cell(ui, head_resp.id, cell(i, 0));
     widgets::access(app, ui, head_resp.id, |node| {
-        node.set_label(named(app, i, "mixer track"));
+        node.set_label("Select track");
         node.set_selected(selected);
     });
     if head_resp.clicked() {
@@ -272,7 +272,7 @@ fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
         "Mute / solo: click to mute, right-click to solo, Ctrl+click to solo this track alone",
     );
     app.focus.cell(ui, resp.id, cell(i, 1));
-    widgets::access(app, ui, resp.id, |node| node.set_label(named(app, i, "audible")));
+    widgets::access(app, ui, resp.id, |node| node.set_label("Audible"));
     if resp.clicked() {
         if i > 0 && ui.input(|input| input.modifiers.command) {
             app.exec("mixer.soloOnly", json!({"insert": i}));
@@ -297,7 +297,7 @@ fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
     }
     app.focus.cell(ui, egui::Id::new(id("pan")), cell(i, 2).slider());
     widgets::access(app, ui, egui::Id::new(id("pan")), |node| {
-        node.set_label(named(app, i, "panning"));
+        node.set_label("Panning");
         node.set_value(pan_reading(ins.pan));
     });
     target_menu(app, ui, &id("pan"), json!({"type": "insert-pan", "insert": i}));
@@ -366,7 +366,7 @@ fn strip(app: &mut LoopcraftApp, ui: &Ui, i: usize, rect: Rect, m: &Metrics) {
     }
     widgets::access(app, ui, resp.id, |node| {
         focus::slider(node, pos, Some(db_reading(ins.volume)));
-        node.set_label(named(app, i, "volume"));
+        node.set_label("Volume");
     });
     let new = if resp.double_clicked() {
         Some(0.8)
@@ -482,6 +482,8 @@ fn send(app: &mut LoopcraftApp, ui: &Ui, i: usize, center: Pos2) {
         let lamp = Rect::from_center_size(center, vec2(13.0, 13.0));
         let resp = widgets::led(app, ui, &id, lamp, src.to_master, &format!("{name} to master: click to switch the route on or off, right-click for routing"));
         app.focus.cell(ui, resp.id, cell(i, 5));
+        // In the master's group: where it goes is the group, what comes is the name.
+        widgets::access(app, ui, resp.id, |node| node.set_label(format!("Route from {name}")));
         if resp.clicked() {
             app.exec("mixer.route", json!({"insert": from, "to_master": !src.to_master}));
         }

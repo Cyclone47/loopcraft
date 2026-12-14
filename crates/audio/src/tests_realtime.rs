@@ -18,15 +18,15 @@ pub(super) fn busy() -> (Arc<Project>, Arc<SampleBank>) {
     for (id, value) in [("arp", 1.0), ("arp_range", 2.0), ("echoes", 2.0), ("echo_pan", 0.5)] {
         assert!(pluck.settings.set(id, value), "{id}");
     }
-    let pluck = p.add_channel(pluck);
+    let pluck = p.add_channel(pluck).unwrap();
     let chord = |start: u32| [57, 60, 64].map(|key| Note { key, start, len: 192, ..Note::default() });
     p.patterns[0].notes.insert(p.channels[pluck].id, chord(0).into_iter().chain(chord(384)).collect());
-    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let osc = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     p.patterns[0].notes.insert(p.channels[osc].id, (0..8).map(|b| Note { key: 45, start: b * 96, len: 48, ..Note::default() }).collect());
     let mut plugin = Plugin { sample: "tone".into(), ..Plugin::new(PluginKind::Sampler) };
     plugin.set(sampler::STRETCH, 1.0);
     plugin.set(sampler::TEMPO, 120.0);
-    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() });
+    let audio = p.add_channel(Channel { plugin, insert: 2, ..Channel::default() }).unwrap();
     let mut reverb = Plugin::new(PluginKind::Convolution);
     reverb.set(cv::DECAY, 0.4);
     p.mixer[1].effects =
@@ -95,9 +95,13 @@ fn played(r: &mut Renderer, block: usize, frames: usize) -> AudioBuffer {
 /// trigger), and its convolution reverb takes its mix where the sound goes in, not where it comes
 /// out (`sent` in the reverb's arm of the effect chain). With those two left as they were, the
 /// values before still held: 0x5cd5_00f1_3bf1_b4b8 offline, 0xd790_5486_34b9_fea9,
-/// 0x89d7_d067_5f42_af7b and 0x2462_ef14_6298_1110 looping.
+/// 0x89d7_d067_5f42_af7b and 0x2462_ef14_6298_1110 looping. The looping ones were re-taken once
+/// more when a wrap inside a block began to end the block there (`Renderer::turn`), so that what
+/// plays after it reads its automation and tempo where the loop starts: the offline render, which
+/// does not loop, still held, and so did 0xc2cb_b066_a0b4_9bad, 0x9015_2b26_9fe0_1610 and
+/// 0x59ae_1712_be93_c5e3 looping with the block left whole.
 pub(super) const OFFLINE: u64 = 0xbab3_8349_f743_db98;
-const LOOPING: [(usize, u64); 3] = [(64, 0xc2cb_b066_a0b4_9bad), (256, 0x9015_2b26_9fe0_1610), (1024, 0x59ae_1712_be93_c5e3)];
+const LOOPING: [(usize, u64); 3] = [(64, 0xc062_0f48_4bd9_c4b6), (256, 0x9dec_cc72_d073_a93f), (1024, 0x3127_d875_9e41_cdb2)];
 /// Sines, exponentials and powers come from the platform's maths library, so the last bit is
 /// only the same where the fingerprints were taken.
 pub(super) const PINNED: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));
@@ -189,7 +193,7 @@ fn a_staged_project_swaps_in_without_the_render_making_anything() {
     let mut edited = (*project).clone();
     edited.mixer[5].effects.push(EffectSlot { plugin: Plugin::new(PluginKind::Delay), ..EffectSlot::default() });
     edited.mixer.push(Default::default());
-    edited.add_channel(Channel { insert: 5, ..Channel::default() });
+    edited.add_channel(Channel { insert: 5, ..Channel::default() }).unwrap();
     edited.clips.extend((0..40).map(|track| Clip {
         track,
         start: 0,
@@ -223,7 +227,7 @@ fn droning() -> Mutex<Renderer> {
     // FM with no modulation: a sine.
     let mut plugin = Plugin::new(PluginKind::Fm);
     plugin.set(1, 0.0);
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
     r.note_on(ch, 33, 1.0);
     Mutex::new(r)

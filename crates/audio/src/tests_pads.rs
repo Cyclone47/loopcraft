@@ -124,7 +124,7 @@ fn two_hits(second: u8, set: &[(usize, usize, f32)]) -> AudioBuffer {
     bank.insert("pad0".into(), mono(vec![0.5; SR as usize * 2]));
     bank.insert("pad1".into(), mono(vec![0.25; 160]));
     let mut p = Project { tempo: 120.0, channels: Vec::new(), ..Project::default() };
-    let ch = p.add_channel(Channel { volume: 1.0, ..kit(2, set) });
+    let ch = p.add_channel(Channel { volume: 1.0, ..kit(2, set) }).unwrap();
     let notes = vec![Note { key: 60, start: 0, len: 6, vel: 1.0, ..Note::default() }, Note { key: second, start: PPQ, len: 6, vel: 1.0, ..Note::default() }];
     p.patterns[0].notes.insert(p.channels[ch].id, notes);
     render_offline(Arc::new(p), Arc::new(bank), SR, PlayMode::Pattern(0), 0.0)
@@ -189,7 +189,7 @@ fn busy() -> (Arc<Project>, Arc<SampleBank>) {
     }
     assert!(ch.plugin.set(dp::VELOCITY, 0.6));
     let mut p = Project { channels: Vec::new(), ..Project::default() };
-    let at = p.add_channel(ch);
+    let at = p.add_channel(ch).unwrap();
     let notes = (0..8u32).flat_map(|half| (0..dp::PADS as u32).map(move |pad| (half, pad))).map(|(half, pad)| Note {
         key: 60 + pad as u8,
         start: half * PPQ / 2 + pad * 3,
@@ -197,6 +197,8 @@ fn busy() -> (Arc<Project>, Arc<SampleBank>) {
         vel: 0.4 + (pad % 4) as f32 * 0.2,
         pan: if pad % 2 == 0 { -0.3 } else { 0.3 },
         fine: (pad % 3) as f32 * 0.1,
+        cutoff: 0.0,
+        resonance: 0.0,
         slide: false,
         muted: false,
     });

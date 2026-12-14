@@ -22,7 +22,7 @@ use std::collections::VecDeque;
 
 use loopcraft_audio::{LeadIn, Renderer};
 use loopcraft_midi::sync::{MAX_POSITION, Rate};
-use loopcraft_project::{ChannelSettings, ControllerLink, PITCH_BEND, STEP, Setting, TEMPO_RANGE, Target};
+use loopcraft_project::{ChannelSettings, ControllerLink, PITCH_BEND, Project, STEP, Setting, TEMPO_RANGE, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -150,6 +150,19 @@ impl Controllers {
             "options.multilink" => self.multilink,
             _ => return None,
         })
+    }
+
+    /// What a move of the controller `source` (MIDI channel, controller number) learns, as
+    /// `controller.input` takes it: the first parameter waiting, unless it is the controller the
+    /// last link was learned from. `None` when nothing is learned, or when the parameter has left
+    /// the project since (it is still taken from the queue).
+    pub fn learn(&mut self, project: &Project, source: (u8, u8)) -> Option<ControllerLink> {
+        if self.learned == Some(source) {
+            return None;
+        }
+        let target = self.learning.pop_front()?;
+        self.learned = Some(source);
+        project.automation_scale(&target).is_some().then_some(ControllerLink { channel: source.0, cc: source.1, target })
     }
 
     /// Another project: what was tweaked and what waited were the old one's.
@@ -338,9 +351,12 @@ fn learn(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"waiting": c.learning.len(), "label": label}))
 }
 
-/// One parameter per controller and one controller per parameter: a new link replaces both.
 fn connect(s: &mut Session, link: ControllerLink) -> Result<usize> {
-    let links = &mut s.edit().controllers;
+    relink(&mut s.edit().controllers, link)
+}
+
+/// One parameter per controller and one controller per parameter: a new link replaces both.
+pub fn relink(links: &mut Vec<ControllerLink>, link: ControllerLink) -> Result<usize> {
     links.retain(|l| (l.channel, l.cc) != (link.channel, link.cc) && l.target != link.target);
     if links.len() >= MAX_LINKS {
         return Err(Error::BadParam(format!("a project holds at most {MAX_LINKS} controller links")));
@@ -366,18 +382,11 @@ fn unlink(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn input(s: &mut Session, p: &Value) -> Result<Value> {
     let ((channel, cc), value) = (source(p)?, need(p, "value")? as f32);
-    let c = &mut s.controllers;
-    if !c.switches.midi_remote {
+    if !s.controllers.switches.midi_remote {
         return Ok(json!({"ignored": true}));
     }
-    if c.learned != Some((channel, cc))
-        && let Some(target) = c.learning.pop_front()
-    {
-        c.learned = Some((channel, cc));
-        // What waited may have left the project since: then nothing is linked.
-        if s.project.automation_scale(&target).is_some() {
-            connect(s, ControllerLink { channel, cc, target })?;
-        }
+    if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
+        connect(s, link)?;
     }
     let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
         return Ok(json!({"linked": false}));

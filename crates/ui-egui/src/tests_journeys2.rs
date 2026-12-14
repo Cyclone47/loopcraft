@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use egui::{pos2, vec2};
 use egui_kittest::kittest::Queryable;
-use loopcraft_project::{ClipSource, PluginKind, Project, drum_pads as dp};
+use loopcraft_project::{ClipSource, PluginKind, Project, STEP, drum_pads as dp};
 use serde_json::json;
 
 use super::tests_journeys::*;
@@ -1376,10 +1376,80 @@ fn journey_19_the_windows_layout_and_a_pattern_clip_opened_in_the_piano_roll() {
     let clip = project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: lead }).unwrap();
     assert!(!view(&rig).piano_roll);
     rig.send("ui.click", json!({"id": format!("playlist.clip{clip}"), "double": true}));
-    let channel = project.channels.iter().position(|ch| project.patterns[lead].notes.get(&ch.id).is_some_and(|n| !n.is_empty())).unwrap();
+    // The first channel with notes in a pattern; with `melodic`, the first with notes the channel rack cannot edit as steps.
+    let first = |pat: usize, melodic: bool| {
+        project
+            .channels
+            .iter()
+            .position(|ch| project.patterns[pat].notes.get(&ch.id).is_some_and(|n| !n.is_empty() && (!melodic || !crate::rack::fits(&project, pat, n))))
+    };
     let app = rig.app();
     assert!(app.session.view.piano_roll && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
-    assert_eq!((app.session.pattern, app.session.channel), (lead, channel));
+    assert_eq!((app.session.pattern, Some(app.session.channel)), (lead, first(lead, true)));
     assert!(rig.has("piano.grid"));
+
+    // So does a double-click on a pattern's row in the picker beside the playlist, for a pattern
+    // with melodic notes. One that is only steps opens in the channel rack instead.
+    rig.click("panel.pianoRoll.close");
+    assert!(!view(&rig).piano_roll);
+    let tune = (0..project.patterns.len()).find(|&i| i != lead && first(i, true).is_some()).unwrap();
+    let beat = (0..project.patterns.len()).find(|&i| first(i, false).is_some() && first(i, true).is_none()).unwrap();
+    let open = |rig: &mut Rig, pat: usize| {
+        assert!(rig.has(&format!("playlist.pattern{pat}")));
+        rig.send("ui.click", json!({"id": format!("playlist.pattern{pat}"), "double": true}));
+    };
+    open(&mut rig, tune);
+    let app = rig.app();
+    assert!(app.session.view.piano_roll && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
+    assert_eq!((app.session.pattern, Some(app.session.channel)), (tune, first(tune, true)));
+    rig.click("panel.pianoRoll.close");
+    open(&mut rig, beat);
+    let app = rig.app();
+    assert!(app.session.view.channel_rack && !app.session.view.piano_roll && front(&rig) == Some(Panel::Rack), "{}", app.status);
+    assert_eq!((app.session.pattern, Some(app.session.channel)), (beat, first(beat, false)));
+    rig.click("panel.channelRack.close");
+
+    // With the piano roll always wanted (Settings ▸ General), steps open there too.
+    rig.run("options.set", json!({"always_piano_roll": true}));
+    open(&mut rig, beat);
+    let app = rig.app();
+    assert!(app.session.view.piano_roll && !app.session.view.channel_rack && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
+    assert_eq!((app.session.pattern, Some(app.session.channel)), (beat, first(beat, false)));
+    rig.run("options.set", json!({"always_piano_roll": false}));
+    rig.click("panel.pianoRoll.close");
+
+    // A rack whose group filter hides every channel with notes in the pattern shows them all; one
+    // that shows such a channel is left as it is.
+    let quiet = (0..project.channels.len()).find(|&c| project.patterns[beat].notes.get(&project.channels[c].id).is_none_or(|n| n.is_empty())).unwrap();
+    rig.run("channel.group", json!({"channel": quiet, "group": "Elsewhere"}));
+    rig.run("channel.filter", json!({"group": "Elsewhere"}));
+    open(&mut rig, beat);
+    assert_eq!(view(&rig).rack.filter, None);
+    rig.click("panel.channelRack.close");
+    let group = rig.app().session.project.channels[first(beat, false).unwrap()].group.clone();
+    rig.run("channel.filter", json!({"group": group.clone()}));
+    open(&mut rig, beat);
+    assert_eq!(view(&rig).rack.filter, Some(group));
+    rig.click("panel.channelRack.close");
+    rig.run("channel.filter", json!({}));
+
+    // Steps past the last button a rack row has cannot be edited there: such a pattern opens in the
+    // piano roll, from the list and from its clip.
+    let long = rig.run("pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    let channel = first(beat, false).unwrap();
+    for step in [0, 64] {
+        rig.run("note.add", json!({"channel": channel, "pattern": long, "start": step * STEP, "key": 60, "len": STEP}));
+    }
+    open(&mut rig, long);
+    let app = rig.app();
+    assert!(app.session.view.piano_roll && !app.session.view.channel_rack && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
+    assert_eq!((app.session.pattern, app.session.channel), (long, channel));
+    rig.click("panel.pianoRoll.close");
+    rig.run("playlist.addClip", json!({"track": 5, "start": 0, "pattern": long}));
+    let clip = rig.app().session.project.clips.iter().position(|c| c.source == ClipSource::Pattern { index: long }).unwrap();
+    rig.send("ui.click", json!({"id": format!("playlist.clip{clip}"), "double": true}));
+    let app = rig.app();
+    assert!(app.session.view.piano_roll && !app.session.view.channel_rack && front(&rig) == Some(Panel::PianoRoll), "{}", app.status);
+    assert_eq!((app.session.pattern, app.session.channel), (long, channel));
     let _ = std::fs::remove_dir_all(dir);
 }

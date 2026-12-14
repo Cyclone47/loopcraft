@@ -28,7 +28,7 @@ fn everything() -> (Project, Arc<SampleBank>) {
             // (Of the Drum Pads only: the pad its note on key 67 strikes, and one more.)
             plugin.set_pad(7, "tone");
             plugin.set_pad(0, "tone");
-            let at = p.add_channel(Channel { plugin, insert: 1 + p.channels.len() % 4, ..Channel::default() });
+            let at = p.add_channel(Channel { plugin, insert: 1 + p.channels.len() % 4, ..Channel::default() }).unwrap();
             notes.insert(p.channels[at].id, (0..4).map(|i| Note { start: i * 20, len: 30, key: 40 + 9 * i as u8, slide: i == 3, ..Note::default() }).collect());
         } else {
             p.mixer[effects % 5].effects.push(EffectSlot { plugin, smart_disable: effects % 2 == 0, ..EffectSlot::default() });

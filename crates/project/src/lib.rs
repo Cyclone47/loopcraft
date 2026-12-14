@@ -19,11 +19,11 @@ pub use bars::{Bars, Section};
 pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RANGE, LFO_BEATS, LFO_HZ_RANGE, Lfo, LfoShape, MAX_STEPS, simplify};
 pub use hosted::{Format, Hosted};
 pub use plugins::{
-    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, formant, freq_shifter, granular,
-    imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer, soundfont, strings, stutter,
-    tone_gen, tuner, vocoder, wavetable,
+    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
+    freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, pitch_shifter, sampler, shaper, slicer,
+    soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
-pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
+pub use sanitise::{CLIP_GAIN_DB, MAX_ARRANGEMENTS, MAX_CHANNELS, MAX_EFFECTS, MAX_INSERTS, MAX_LINKS, MAX_PATH, MAX_POINTS, MAX_TICK, MAX_TRACKS, VERSION};
 pub use settings::{ARPS, ChannelSettings, DIVISIONS, Setting, division};
 
 /// Ticks per quarter note.
@@ -51,6 +51,11 @@ pub struct Note {
     pub pan: f32,
     /// Fine pitch in cents, -100..100.
     pub fine: f32,
+    /// What the note adds to its instrument's filter cutoff, -1..1 of the knob's whole travel
+    /// (0 leaves the knob as it is). An instrument without a filter ignores it.
+    pub cutoff: f32,
+    /// What the note adds to its instrument's filter resonance, -1..1 as `cutoff`.
+    pub resonance: f32,
     /// A muted note stays in the pattern but makes no sound.
     pub muted: bool,
     /// A slide note starts no sound of its own: it glides the notes its channel is holding to
@@ -60,7 +65,7 @@ pub struct Note {
 
 impl Default for Note {
     fn default() -> Self {
-        Note { start: 0, len: STEP, key: ROOT_KEY, vel: 0.78, pan: 0.0, fine: 0.0, muted: false, slide: false }
+        Note { start: 0, len: STEP, key: ROOT_KEY, vel: 0.78, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, muted: false, slide: false }
     }
 }
 
@@ -461,7 +466,50 @@ impl Project {
         self.mixer.get(insert)?.sends.iter().find(|send| send.to == to)
     }
 
-    /// Whether a Peak Controller can drive `target`: anything the project has that a curve can,
+    /// Keeps each Envelope Controller on the channel it was set to after an edit of the channel
+    /// rack (`was` the ids of its channels as they were, in order): its channel number follows that
+    /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
+    /// no channel stays.
+    pub fn follow_channels(&mut self, was: &[u32]) {
+        use plugins::envelope_controller as ev;
+        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
+        if was == now {
+            return;
+        }
+        // A channel number as it was, as it is now; `None` for one that named no channel.
+        let follow = |number: f32| {
+            let number = number.round();
+            let id = (number >= 1.0).then(|| was.get(number as usize - 1)).flatten()?;
+            Some(now.iter().position(|other| other == id).map_or(0.0, |at| (at + 1) as f32))
+        };
+        let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
+        for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
+            if let Some(moved) = follow(plugin.get(ev::CHANNEL)) {
+                plugin.set(ev::CHANNEL, moved);
+            }
+        }
+        // The points of an automation clip of the number follow their channels the same way
+        // (an LFO on it, or a controller linked to it, goes by the rack's rows).
+        let chosen = |target: &Target| match *target {
+            Target::EffectParam { insert, slot, param } => {
+                param == ev::CHANNEL && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
+            }
+            _ => false,
+        };
+        let clips: Vec<usize> = self.automation.iter().enumerate().filter(|(_, clip)| chosen(&clip.target)).map(|(i, _)| i).collect();
+        for i in clips {
+            let Some(clip) = self.automation.get(i) else { continue };
+            let Some(scale) = self.automation_scale(&clip.target) else { continue };
+            let Some(clip) = self.automation.get_mut(i) else { continue };
+            for point in &mut clip.points {
+                if let Some(moved) = follow(scale.units(point.value)) {
+                    point.value = scale.level(moved);
+                }
+            }
+        }
+    }
+
+    /// Whether a controller can drive `target`: anything the project has that a curve can,
     /// but the tempo, which the length of the song goes by.
     pub fn can_link(&self, target: &Target) -> bool {
         *target != Target::Tempo && self.automation_scale(target).is_some()
@@ -597,7 +645,7 @@ fn track_height<'de, D: serde::Deserializer<'de>>(de: D) -> Result<f32, D::Error
     Height::deserialize(de)?.points().ok_or_else(|| serde::de::Error::custom("a track height is points or small, normal or large"))
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EffectSlot {
     pub plugin: Plugin,
@@ -607,14 +655,49 @@ pub struct EffectSlot {
     /// Smart disable: the effect is left out of the render while it has nothing to work on and
     /// its tail has rung out, and is back with the first sound that reaches it.
     pub smart_disable: bool,
-    /// A Peak Controller only: what the level of its input drives ([`Project::can_link`]).
+    /// A controller only ([`PluginKind::controller`]): what its level drives ([`Project::can_link`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub link: Option<Target>,
+    /// Which effect this is while the app runs: the same through edits of the project (a copy of
+    /// the project keeps it), another for every effect made, loaded or pasted
+    /// ([`EffectSlot::renew`]). The renderer knows an effect by it as the effects around it change.
+    /// Never saved, and no part of what the effect is ([`PartialEq`]).
+    #[serde(skip, default = "next_instance")]
+    pub instance: u64,
+}
+
+/// A number no effect made before has had ([`EffectSlot::instance`]).
+fn next_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+impl EffectSlot {
+    /// Makes this another effect for the renderer ([`EffectSlot::instance`]): for a copy that is
+    /// put in beside, or in place of, the effect it is a copy of.
+    pub fn renew(&mut self) {
+        self.instance = next_instance();
+    }
 }
 
 impl Default for EffectSlot {
     fn default() -> Self {
-        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, link: None }
+        EffectSlot { plugin: Plugin::new(PluginKind::Reverb), enabled: true, mix: 1.0, smart_disable: false, link: None, instance: next_instance() }
+    }
+}
+
+/// Whether every mixer track of `a` and `b` holds the same effects in the same order, as the
+/// renderer knows them ([`EffectSlot::instance`]): where projects that compare equal still differ
+/// for it (a copy and its original moved past each other, a paste over its like).
+pub fn same_effects(a: &Project, b: &Project) -> bool {
+    let same = |x: &Insert, y: &Insert| x.effects.len() == y.effects.len() && x.effects.iter().zip(&y.effects).all(|(s, t)| s.instance == t.instance);
+    a.mixer.len() == b.mixer.len() && a.mixer.iter().zip(&b.mixer).all(|(x, y)| same(x, y))
+}
+
+impl PartialEq for EffectSlot {
+    fn eq(&self, other: &Self) -> bool {
+        let EffectSlot { plugin, enabled, mix, smart_disable, link, instance: _ } = self;
+        (plugin, enabled, mix, smart_disable, link) == (&other.plugin, &other.enabled, &other.mix, &other.smart_disable, &other.link)
     }
 }
 
@@ -789,11 +872,22 @@ impl Project {
         self.beat_ticks() * self.beats_per_bar.clamp(1, 32)
     }
 
-    /// Appends a channel under a fresh id and returns its index.
-    pub fn add_channel(&mut self, mut channel: Channel) -> usize {
+    /// Whether the rack has room for `count` channels more: it holds [`MAX_CHANNELS`] at most, as
+    /// many as an Envelope Controller's channel can name. What adds channels to a project the
+    /// user has asks this first, for all it adds, and adds none when they do not fit.
+    pub fn has_room_for_channels(&self, count: usize) -> bool {
+        self.channels.len().saturating_add(count) <= MAX_CHANNELS
+    }
+
+    /// Appends a channel under a fresh id and returns its index; `None`, and nothing added, when
+    /// the rack is full ([`Project::has_room_for_channels`]: what adds several asks that first).
+    pub fn add_channel(&mut self, mut channel: Channel) -> Option<usize> {
+        if !self.has_room_for_channels(1) {
+            return None;
+        }
         channel.id = self.channels.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1));
         self.channels.push(channel);
-        self.channels.len() - 1
+        Some(self.channels.len() - 1)
     }
 
     /// Playback length of a pattern: the bars it is set to, else its notes rounded up to whole
@@ -861,6 +955,16 @@ impl Project {
     /// wherever it is played.
     pub fn clip_lists(&mut self) -> impl Iterator<Item = &mut Vec<Clip>> {
         std::iter::once(&mut self.clips).chain(self.arrangements.iter_mut().map(|a| &mut a.clips))
+    }
+
+    /// Every plugin of the project: the channels' instruments, then the mixer tracks' effects.
+    pub fn plugins(&self) -> impl Iterator<Item = &Plugin> {
+        self.channels.iter().map(|c| &c.plugin).chain(self.mixer.iter().flat_map(|i| &i.effects).map(|slot| &slot.plugin))
+    }
+
+    /// [`Project::plugins`], to change them.
+    pub fn plugins_mut(&mut self) -> impl Iterator<Item = &mut Plugin> {
+        self.channels.iter_mut().map(|c| &mut c.plugin).chain(self.mixer.iter_mut().flat_map(|i| &mut i.effects).map(|slot| &mut slot.plugin))
     }
 
     /// Whether a channel is audible given every channel's mute and solo state.

@@ -6,14 +6,14 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use hosted::{Loader, Plugin as Hosted, Touch};
+use hosted::{Loader, Plugin as Hosted, Touch, Transport};
 use loopcraft_project::{EffectSlot, Hosted as Entry, Note as Placed, Plugin};
 
 /// The stand-in instrument: the keys it holds, each with its level.
 struct Held(Vec<(u8, f32)>);
 
 impl Hosted for Held {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         let mut next = notes.iter().peekable();
         for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
             while let Some(n) = next.next_if(|n| n.at as usize <= i) {
@@ -35,7 +35,7 @@ impl Hosted for Held {
 struct Half;
 
 impl Hosted for Half {
-    fn process(&mut self, notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         assert!(notes.is_empty(), "an effect is handed no notes");
         l.iter_mut().chain(r.iter_mut()).for_each(|x| *x *= 0.5);
     }
@@ -47,7 +47,7 @@ struct Late(std::collections::VecDeque<(f32, f32)>);
 const LATE: usize = 100;
 
 impl Hosted for Late {
-    fn process(&mut self, _notes: &[Note], l: &mut [f32], r: &mut [f32]) {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, l: &mut [f32], r: &mut [f32]) {
         for (l, r) in l.iter_mut().zip(r.iter_mut()) {
             self.0.push_back((*l, *r));
             (*l, *r) = self.0.pop_front().unwrap_or_default();
@@ -65,23 +65,89 @@ struct Touched;
 static TOUCHED: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 
 impl Hosted for Touched {
-    fn process(&mut self, notes: &[Note], _l: &mut [f32], _r: &mut [f32]) {
+    fn process(&mut self, notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {
         TOUCHED.lock().unwrap().extend_from_slice(notes);
     }
 }
 
+/// The stand-in whose state is read as an installed plugin's is, off its lock ([`Hosted::saver`]):
+/// the read waits in [`SAVING`] (1 while it does) until the test lets it go (2).
+struct Saving;
+
+static SAVING: (Mutex<u8>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl Hosted for Saving {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn saver(&self) -> Option<hosted::Saver> {
+        Some(Box::new(|| {
+            let (state, changed) = &SAVING;
+            let mut state = state.lock().unwrap();
+            *state = 1;
+            changed.notify_all();
+            let state = changed.wait_while(state, |state| *state != 2).unwrap();
+            Some(vec![*state])
+        }))
+    }
+}
+
+/// The stand-in that is as late as its rate is in thousands of frames a second.
+struct Rated(f32);
+
+impl Hosted for Rated {
+    fn process(&mut self, _notes: &[Note], _transport: &Transport, _l: &mut [f32], _r: &mut [f32]) {}
+
+    fn latency(&self) -> usize {
+        (self.0 / 1000.0) as usize
+    }
+}
+
+/// The stand-in that keeps where the song was at each block it is handed, by its uid, in
+/// [`CLOCKED`], with the sample rate it was loaded at (what a VST3 plugin is told with it).
+struct Clock(u64, f32);
+
+static CLOCKED: Mutex<Vec<(u64, usize, f32, Transport)>> = Mutex::new(Vec::new());
+
+impl Hosted for Clock {
+    fn process(&mut self, _notes: &[Note], transport: &Transport, l: &mut [f32], _r: &mut [f32]) {
+        CLOCKED.lock().unwrap().push((self.0, l.len(), self.1, *transport));
+    }
+}
+
+/// What the stand-in [`Clock`] with `uid` was handed, each block's length and transport, and forgets it.
+fn clocked(uid: u64) -> Vec<(usize, Transport)> {
+    clocked_at(uid).into_iter().map(|(frames, _, t)| (frames, t)).collect()
+}
+
+/// [`clocked`], with the rate the copy handed each block was loaded at.
+fn clocked_at(uid: u64) -> Vec<(usize, f32, Transport)> {
+    let mut all = CLOCKED.lock().unwrap();
+    let (ours, rest): (Vec<_>, Vec<_>) = all.drain(..).partition(|(u, ..)| *u == uid);
+    *all = rest;
+    ours.into_iter().map(|(_, frames, rate, t)| (frames, rate, t)).collect()
+}
+
+/// The loads of the plugin with uid [`COUNTED`], which only the test that counts them uses: the
+/// other tests load theirs at the same time.
 static LOADS: AtomicUsize = AtomicUsize::new(0);
+const COUNTED: u64 = 77;
 
 struct Stand;
 
 impl Loader for Stand {
-    fn load(&self, entry: &Entry, _state: &[u8], _rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
+    fn load(&self, entry: &Entry, _state: &[u8], rate: f32, max_block: usize) -> Result<Box<dyn Hosted>, String> {
         assert_eq!(max_block, hosted::MAX_BLOCK);
-        LOADS.fetch_add(1, Ordering::SeqCst);
+        if entry.uid == COUNTED {
+            LOADS.fetch_add(1, Ordering::SeqCst);
+        }
         match entry.id.as_str() {
             "held" => Ok(Box::new(Held(Vec::new()))),
             "half" => Ok(Box::new(Half)),
             "touched" => Ok(Box::new(Touched)),
+            "clock" => Ok(Box::new(Clock(entry.uid, rate))),
+            "saving" => Ok(Box::new(Saving)),
+            "cued" => Ok(Box::new(Cued)),
+            "rated" => Ok(Box::new(Rated(rate))),
             "late" => Ok(Box::new(Late(std::iter::repeat_n((0.0, 0.0), LATE).collect()))),
             _ => Err(format!("no plugin {}", entry.id)),
         }
@@ -139,6 +205,614 @@ fn touches_played_live_reach_a_hosted_instrument_once_and_before_the_notes_they_
 }
 
 #[test]
+fn hosted_plugins_are_told_the_tempo_the_signature_and_where_the_song_is() {
+    use loopcraft_project::{Clip, Marker};
+    // A song of four bars at 90 BPM, two of 4/4 then two of 3/4; a clock for an instrument and
+    // one for an effect on the master.
+    let mut p = Project { tempo: 90.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 60), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 61), false), ..EffectSlot::default() });
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(Clip { track: 0, start: 0, len: 2 * 4 * PPQ + 2 * 3 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    p.markers = vec![Marker::signature(8 * PPQ, 3, 4)];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    let mut out = vec![0.0; 2 * 256];
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+
+    // Stopped: at the start, standing still, at the song's tempo.
+    r.render(&mut out);
+    let stopped = clocked(60);
+    assert_eq!(stopped, [(256, Transport { tempo: 90.0, ..Transport::default() })]);
+    assert_eq!(clocked(61), stopped, "an effect is told the same");
+
+    // Playing: each block where it starts, a quarter note every 2/3 s.
+    r.play();
+    r.render(&mut out);
+    r.render(&mut out);
+    let played = clocked(60);
+    let [(_, first), (_, second)] = played[..] else { panic!("two blocks: {played:?}") };
+    assert_eq!(first, Transport { playing: true, tempo: 90.0, ..Transport::default() });
+    assert!(second.playing && near(second.quarters, 256.0 / 8000.0 * 1.5) && near(second.seconds, 256.0 / 8000.0), "{second:?}");
+    assert_eq!((second.bar, second.bar_start, second.beats, second.unit), (0, 0.0, 4, 4));
+    assert_eq!(clocked(61), played);
+
+    // A beat into the second bar of 3/4: its start, its number and its signature.
+    r.seek(f64::from(8 * 4 * PPQ / 4 + 3 * PPQ + PPQ));
+    r.render(&mut out);
+    let [(_, there)] = clocked(60)[..] else { panic!("one block") };
+    assert!(near(there.quarters, 12.0) && near(there.seconds, 8.0), "{there:?}");
+    assert_eq!((there.bar, there.bar_start, there.beats, there.unit), (3, 11.0, 3, 4));
+    assert!(near(clocked(61)[0].1.quarters, 12.0));
+
+    // A block longer than a plugin is told to expect is handed over in parts, each where it starts.
+    r.seek(0.0);
+    let mut long = vec![0.0; 2 * (hosted::MAX_BLOCK + 100)];
+    r.render(&mut long);
+    for uid in [60, 61] {
+        let parts = clocked(uid);
+        assert_eq!(parts.iter().map(|(frames, _)| *frames).collect::<Vec<_>>(), [hosted::MAX_BLOCK, 100]);
+        assert!(near(parts[0].1.quarters, 0.0) && near(parts[1].1.quarters, hosted::MAX_BLOCK as f64 / 8000.0 * 1.5), "{parts:?}");
+    }
+
+    // Counting in, the song is not playing yet.
+    r.stop();
+    r.lead_in = LeadIn::Count;
+    r.play();
+    r.render(&mut out);
+    assert!(clocked(60).iter().all(|(_, t)| !t.playing && t.quarters == 0.0));
+    let _ = clocked(61);
+}
+
+#[test]
+fn the_time_a_hosted_plugin_is_told_runs_on_through_a_tempo_change() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // 120 BPM for two bars, then a tempo clip holds 60 BPM for two more.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 62), true);
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    for (track, (start, source)) in [(0, ClipSource::Pattern { index: 0 }), (8 * PPQ, ClipSource::Automation { index: 0 })].into_iter().enumerate() {
+        p.clips.push(Clip { track, start, len: 16 * PPQ - start, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    // Six seconds: four at 120 BPM, then two at 60.
+    for _ in 0..(6 * 8000 / 256) {
+        r.render(&mut out);
+    }
+    // The time told is the time played: each block 256 frames on from the one before, to the sample.
+    let told = clocked(62);
+    for (n, (_, t)) in told.iter().enumerate() {
+        assert!((t.seconds - (n * 256) as f64 / 8000.0).abs() < 1e-9, "block {n}: {t:?}");
+        assert_eq!(t.samples, (n * 256) as i64, "block {n} in samples");
+    }
+    let last = told.last().map(|(_, t)| *t).unwrap_or_default();
+    assert!(last.quarters > 9.5 && (last.tempo - 60.0).abs() < 0.01, "past the change: {last:?}");
+}
+
+#[test]
+fn a_hosted_plugin_is_told_every_frame_played_from_a_seek_half_way_between_two() {
+    // Tick 12 at 128 BPM is 2812.5 frames in at 48 kHz: rounded once, then 256 frames a block.
+    let mut p = Project { tempo: 128.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 67), true);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
+    r.seek(12.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for block in 0..4 {
+        // Half way, the device is opened again at the rate it had (another buffer size, say).
+        if block == 2 {
+            let staged = r.basis().retune(48000.0);
+            drop(r.install(staged));
+        }
+        r.render(&mut out);
+    }
+    let samples: Vec<i64> = clocked(67).iter().map(|(_, t)| t.samples).collect();
+    assert_eq!(samples, [2813, 3069, 3325, 3581], "each block exactly the 256 frames played after the one before");
+}
+
+/// A song of four bars at 120 BPM whose one channel is the stand-in [`Clock`] with `uid`.
+fn clocked_song(uid: u64, rate: f32) -> Renderer {
+    use loopcraft_project::Clip;
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", uid), true);
+    let source = ClipSource::Pattern { index: 0 };
+    p.clips.push(Clip { track: 0, start: 0, len: 16 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), rate);
+    r.mode = PlayMode::Song;
+    r
+}
+
+#[test]
+fn a_hosted_plugin_is_told_the_frames_at_the_new_rate_when_the_rate_changes_while_playing() {
+    let mut r = clocked_song(68, 44100.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..100 {
+        r.render(&mut out);
+    }
+    drop(clocked(68));
+    // The output device opens again at 48 kHz, as the desktop app does it: staged, then installed
+    // before its first block. The plugin is loaded again at 48 kHz with it.
+    let staged = r.basis().retune(48000.0);
+    drop(r.install(staged));
+    assert_eq!(r.hosts().rate(), 48000.0);
+    for _ in 0..2 {
+        r.render(&mut out);
+    }
+    // A copy that still runs at another rate (handed over late, made for the rate before) is told
+    // the time in its own frames.
+    drop(r.set_hosts(Arc::new(Hosts::build(&r.project, 44100.0, &r.hosts()))));
+    r.render(&mut out);
+    // 25600 frames at 44.1 kHz are 27863.9 at 48 kHz: the time goes on, now counted at 48 kHz.
+    let told: Vec<(f32, f64, i64)> = clocked_at(68).iter().map(|(_, rate, t)| (*rate, t.seconds, t.samples)).collect();
+    let counted: Vec<(f32, i64)> = told.iter().map(|(rate, _, samples)| (*rate, *samples)).collect();
+    assert_eq!(counted, [(48000.0, 27864), (48000.0, 28120), (44100.0, 26070)], "{told:?}");
+    for (n, (_, seconds, _)) in told.iter().enumerate() {
+        assert!((seconds - (25600.0 / 44100.0 + (n * 256) as f64 / 48000.0)).abs() < 1e-9, "block {n}: {seconds}");
+    }
+}
+
+#[test]
+fn notes_held_across_a_change_of_rate_go_on_on_the_new_copy_and_end_where_they_would_have() {
+    // A note of the pattern half a second long (a quarter at 120 BPM), and a key held down live.
+    let mut p = project();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: PPQ, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 44100.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 100];
+    for _ in 0..100 {
+        r.render(&mut out);
+    }
+    r.note_on(0, 72, 0.5);
+    r.render(&mut out);
+    assert!((out[0] - 0.75).abs() < 1e-4, "both sound: {}", out[0]);
+    // The output goes to 48 kHz with 10 100 of the note's 22 050 frames played: 11 950 left, which
+    // are 13 006.8 at 48 kHz. The instrument is loaded again for it.
+    let staged = r.basis().retune(48000.0);
+    drop(r.install(staged));
+    let mut left: Vec<f32> = Vec::new();
+    for block in 0..150 {
+        if block == 140 {
+            r.note_off(0, 72);
+        }
+        r.render(&mut out);
+        left.extend(out.iter().step_by(2));
+    }
+    assert!((left[0] - 0.75).abs() < 1e-4, "both go on on the new copy: {}", left[0]);
+    let ends = left.iter().position(|x| (x - 0.75).abs() > 1e-4).unwrap_or(left.len());
+    assert!((13_005..=13_007).contains(&ends), "the pattern's note ends {ends} frames on");
+    assert!(left[ends..14_000].iter().all(|x| (x - 0.25).abs() < 1e-4), "the key held down holds on");
+    assert!(left[14_000..].iter().all(|x| *x == 0.0), "and ends when it is let go");
+}
+
+#[test]
+fn a_plugins_state_is_read_for_a_change_of_rate_without_holding_it() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("saving", 74), true);
+    let old = Arc::new(Hosts::build(&p, 44100.0, &Hosts::default()));
+    let shared = old.get(74).cloned().unwrap();
+    // The copies are loaded again at 48 kHz on a worker, which reads the old copy's state first...
+    let worker = {
+        let (p, old) = (p.clone(), old.clone());
+        std::thread::spawn(move || Hosts::build(&p, 48000.0, &old))
+    };
+    let (state, changed) = &SAVING;
+    drop(changed.wait_while(state.lock().unwrap(), |state| *state != 1).unwrap());
+    // ...while the project is saved: the copy is free for it.
+    assert!(shared.try_lock().is_ok(), "the copy is not held while its state is read");
+    let mut saved = p.clone();
+    old.store(&mut saved);
+    *state.lock().unwrap() = 2;
+    changed.notify_all();
+    assert!(worker.join().unwrap().get(74).is_some());
+}
+
+/// A project whose master holds an effect as late as its rate in kHz, at `uid`.
+fn rated(uid: u64) -> Project {
+    let mut p = project();
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("rated", uid), false), ..EffectSlot::default() });
+    p
+}
+
+#[test]
+fn a_device_open_that_was_given_up_leaves_the_delays_of_the_plugins_that_play() {
+    let p = rated(75);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 44100.0);
+    assert_eq!(r.latency(), 44);
+    // The output device was to open at 48 kHz, its plugins loaded for it, and then did not...
+    drop(r.basis().retune(48000.0));
+    // ...so an edit planned after it plans with the delays of the copies that still play.
+    r.set_project(Arc::new(Project { tempo: 130.0, ..p }));
+    assert_eq!((r.latency(), r.hosts().delay(75)), (44, 44));
+}
+
+#[test]
+fn copies_made_for_another_rate_and_never_taken_over_leave_the_delays_alone() {
+    let p = rated(78);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 48000.0);
+    // A worker loaded the plugins for the rate before the device changed it, and gave them up.
+    let stale = Hosts::build(&p, 44100.0, &r.hosts());
+    assert_eq!(stale.delay(78), 44);
+    r.set_project(Arc::new(Project { tempo: 130.0, ..p.clone() }));
+    assert_eq!(r.latency(), 48);
+    drop(stale);
+    // Copies that are taken over bring their delays with them.
+    let staged = r.basis().stage_hosted(Arc::new(p.clone()), Arc::new(Hosts::build(&p, 48000.0, &Hosts::default())));
+    drop(r.install(staged));
+    assert_eq!((r.latency(), r.hosts().delay(78)), (48, 48));
+}
+
+#[test]
+fn an_edit_staged_before_a_plugin_finished_loading_is_staged_again_with_its_delay() {
+    // An effect was added and is still loading: until it is, it is not late at all.
+    let enabled = Arc::new(rated(79));
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 48000.0);
+    r.set_project(enabled.clone());
+    assert_eq!(r.latency(), 0);
+    // It is turned off, staged with the copies loaded so far...
+    let mut off = (*enabled).clone();
+    off.mixer[0].effects[0].enabled = false;
+    let off = Arc::new(off);
+    let staged = r.basis().stage(off.clone());
+    // ...while it finishes loading, and the delay it reports is planned for the mix.
+    let loaded = Arc::new(Hosts::build(&enabled, 48000.0, &r.hosts()));
+    let worker = r.basis().stage_hosted(enabled, loaded);
+    drop(r.install(worker));
+    assert_eq!(r.latency(), 48);
+    // What was staged before it came is not what the renderer has now: it is staged again, and
+    // the effect that is off delays nothing. Its copy fits the project, so nothing else would.
+    assert!(!r.current(&staged));
+    drop(staged);
+    let staged = r.basis().stage(off.clone());
+    assert!(r.current(&staged));
+    drop(r.install(staged));
+    assert_eq!(r.latency(), 0);
+    assert!(r.hosts().fits(&off, 48000.0));
+}
+
+#[test]
+fn a_pause_keeps_the_time_a_hosted_plugin_is_told_and_a_seek_reads_it_anew() {
+    // Quarter 8 at 120 BPM is four seconds in; the tempo then drops to 60, which would put it at eight.
+    let mut r = clocked_song(69, 8000.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..125 {
+        r.render(&mut out);
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..(*r.project).clone() }));
+    r.pause();
+    r.render(&mut out);
+    r.render(&mut out);
+    r.play();
+    r.render(&mut out);
+    let told: Vec<Transport> = clocked(69).into_iter().skip(125).map(|(_, t)| t).collect();
+    let still = |t: &Transport| (t.playing, (t.seconds * 1e6).round() / 1e6, t.samples);
+    assert_eq!(told.iter().map(still).collect::<Vec<_>>(), [(false, 4.0, 32000), (false, 4.0, 32000), (true, 4.0, 32000)]);
+    r.render(&mut out);
+    let on = clocked(69).iter().map(|(_, t)| still(t)).collect::<Vec<_>>();
+    assert_eq!(on, [(true, 4.032, 32256)], "playing on from where it paused");
+    // Put back where it stands, the playhead is told the time of the tempo it plays at now.
+    r.pause();
+    let at = r.pos;
+    r.seek(at);
+    r.render(&mut out);
+    let read = clocked(69).first().map(|(_, t)| *t).unwrap_or_default();
+    assert!((read.seconds - at / f64::from(PPQ)).abs() < 1e-9, "a quarter a second at 60 BPM: {read:?}");
+}
+
+#[test]
+fn a_pause_marker_keeps_the_time_a_hosted_plugin_is_told() {
+    // A pause marker at tick 770, which falls between two frames, just past quarter 8 (four
+    // seconds in at 120 BPM); the tempo drops to 60 on the way, which would put it at eight.
+    let mut r = clocked_song(70, 8000.0);
+    let pause = loopcraft_project::Marker { tick: 770, kind: MarkerKind::Pause, ..Default::default() };
+    r.set_project(Arc::new(Project { markers: vec![pause], ..(*r.project).clone() }));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..125 {
+        r.render(&mut out);
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..(*r.project).clone() }));
+    // Two ticks at 60 BPM are 166.7 frames: 167 are played, the playhead is put back on the
+    // marker, and the rest of the block stands there, a block of its own.
+    r.render(&mut out);
+    assert!(!r.playing && r.pos == 770.0, "paused on the marker at {}", r.pos);
+    r.render(&mut out);
+    r.play();
+    r.render(&mut out);
+    r.render(&mut out);
+    let told: Vec<_> = clocked(70).into_iter().skip(125).map(|(frames, t)| (frames, t.playing, (t.seconds * 1e6).round() / 1e6, t.samples)).collect();
+    let paused = (false, 4.020875, 32167);
+    assert_eq!(
+        told,
+        [
+            (167, true, 4.0, 32000),
+            (89, paused.0, paused.1, paused.2),
+            (256, paused.0, paused.1, paused.2),
+            (256, true, 4.020875, 32167),
+            (256, true, 4.052875, 32423)
+        ]
+    );
+}
+
+#[test]
+fn a_hosted_plugin_is_told_the_tempo_where_a_loop_wraps_to() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    // A 60 BPM tempo clip from quarter 4 on, the loop the first eight quarters: the stored 120 BPM
+    // plays where the loop starts.
+    let mut r = clocked_song(71, 8000.0);
+    let mut p = (*r.project).clone();
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: 4 * PPQ, len: 8 * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    r.set_project(Arc::new(p));
+    r.set_loop(Some((0, 8 * PPQ)));
+    // The block starts at the loop's end, under the 60 BPM clip, and wraps at once.
+    r.seek(f64::from(8 * PPQ));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    // And it plays at it: 256 frames at 120 BPM and 8 kHz are 6.144 ticks, where the next block starts.
+    assert!((r.pos - 6.144).abs() < 1e-9, "played on at 120 BPM to {}", r.pos);
+    r.render(&mut out);
+    let told: Vec<(f64, f64, f64)> = clocked(71).iter().map(|(_, t)| (t.quarters * f64::from(PPQ), t.tempo, t.seconds)).collect();
+    let near = |(a, b, c): (f64, f64, f64), (x, y, z): (f64, f64, f64)| (a - x).abs() < 1e-9 && (b - y).abs() < 1e-9 && (c - z).abs() < 1e-9;
+    assert!(near(told[0], (0.0, 120.0, 0.0)) && near(told[1], (6.144, 120.0, 0.032)), "the loop's start, its tempo, then on at it: {told:?}");
+}
+
+/// [`clocked_song`] with a 60 BPM tempo clip over quarters `from..to`; the stored tempo is 120.
+fn clocked_song_at_sixty(uid: u64, (from, to): (u32, u32)) -> Renderer {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, TEMPO_RANGE};
+    let mut r = clocked_song(uid, 8000.0);
+    let mut p = (*r.project).clone();
+    let sixty = (60.0 - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, sixty)], ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: from * PPQ, len: (to - from) * PPQ, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    r.set_project(Arc::new(p));
+    r
+}
+
+/// 120 BPM at 8 kHz: ticks a frame.
+const AT_120: f64 = 120.0 * 96.0 / (60.0 * 8000.0);
+
+#[test]
+fn a_loop_that_wraps_inside_a_block_plays_on_at_the_tempo_where_it_starts() {
+    // The loop is the first eight quarters; the last four are under a 60 BPM clip, the first play
+    // at the stored 120. A block starts 100 frames or so before the loop's end.
+    let mut r = clocked_song_at_sixty(72, (4, 12));
+    r.set_loop(Some((0, 8 * PPQ)));
+    r.seek(f64::from(8 * PPQ) - 1.2);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    // The plugin is handed the block up to the wrap at 60 BPM, then one from the loop's start at 120.
+    let told = clocked(72);
+    let [(before, up), (after, round)] = told.as_slice() else { panic!("two blocks: {told:?}") };
+    assert!(before + after == 256 && up.tempo == 60.0 && up.quarters < 8.0, "{told:?}");
+    assert!((round.quarters, round.tempo, round.seconds) == (0.0, 120.0, 0.0), "{round:?}");
+    // And the playhead moved on from the loop's start at 120 BPM, where the next block is told it is.
+    assert!((r.pos - *after as f64 * AT_120).abs() < 1e-9, "{} after {after} frames", r.pos);
+    r.render(&mut out);
+    let next = clocked(72).first().map(|(_, t)| *t).unwrap_or_default();
+    assert!((next.quarters * f64::from(PPQ) - *after as f64 * AT_120).abs() < 1e-9 && next.tempo == 120.0, "{next:?}");
+    assert!((next.seconds - *after as f64 / 8000.0).abs() < 1e-9, "{next:?}");
+}
+
+#[test]
+fn a_jump_that_waits_for_its_bar_lands_at_the_tempo_where_it_lands() {
+    // Under a 60 BPM clip over the first two bars, a jump marker on beat 3 waits for the bar line
+    // (quarter 4) and goes on to quarter 12, where the stored 120 BPM plays.
+    let mut r = clocked_song_at_sixty(73, (0, 8));
+    let jump = loopcraft_project::Marker { tick: 2 * PPQ, kind: MarkerKind::Jump, to: 12 * PPQ, ..Default::default() };
+    r.set_project(Arc::new(Project { markers: vec![jump], jumps: loopcraft_project::perform::Quantize::Bar, ..(*r.project).clone() }));
+    // From a tick in, so that the bar line falls inside a block (83.3 frames before 32000).
+    r.seek(1.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    // Four quarters at 60 BPM are four seconds: 32000 frames, and a little more.
+    for _ in 0..130 {
+        r.render(&mut out);
+    }
+    let told = clocked(73);
+    let landed = told.iter().position(|(_, t)| t.quarters >= 12.0).unwrap_or(told.len());
+    let ((before, up), (after, there)) = (told[landed - 1], told[landed]);
+    assert!(up.tempo == 60.0 && (up.quarters * f64::from(PPQ) + before as f64 * 0.012 - 4.0 * f64::from(PPQ)).abs() < 0.012, "up to the bar line: {up:?}");
+    // Where it lands is read off the song: eight quarters at 60 BPM, then four at 120, are 10 s.
+    assert!((there.quarters, there.tempo) == (12.0, 120.0) && (there.seconds - 10.0).abs() < 1e-9, "{there:?}");
+    let next = told[landed + 1].1;
+    assert!((next.quarters * f64::from(PPQ) - (12.0 * f64::from(PPQ) + after as f64 * AT_120)).abs() < 1e-9 && next.tempo == 120.0, "on at 120 BPM: {next:?}");
+}
+
+#[test]
+fn a_tempo_map_of_a_dense_curve_is_made_in_a_moment() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    // A tempo clip of 200 000 points: read from its first point at each, its map would take
+    // hours; found by halving, a moment.
+    let mut p = project();
+    let points = (0..200_000u32).map(|i| AutoPoint::at(i * 4, (i % 7) as f32 / 6.0)).collect();
+    p.automation.push(AutomationClip { target: Target::Tempo, points, ..AutomationClip::default() });
+    let source = ClipSource::Automation { index: 0 };
+    p.clips.push(Clip { track: 1, start: 0, len: 800_000, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    let started = std::time::Instant::now();
+    let map = TempoMap::of(&p);
+    assert!(started.elapsed().as_secs_f64() < 5.0, "took {:?}", started.elapsed());
+    assert!(map.secs(&p, 800_000.0) > 0.0);
+}
+
+#[test]
+fn staging_keeps_the_tempo_map_until_the_tempo_changes() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip};
+    let mut p = project();
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![AutoPoint::at(0, 0.5), AutoPoint::at(PPQ, 0.25)], ..AutomationClip::default() });
+    p.clips.push(Clip {
+        track: 1,
+        start: 0,
+        len: PPQ,
+        offset: 0,
+        source: ClipSource::Automation { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    });
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    let first = r.tempos.clone();
+    // A mixer edit, or a note, leaves the tempo as it was: the map is kept, not made again.
+    p.mixer[1].volume = 0.25;
+    r.set_project(Arc::new(p.clone()));
+    assert!(Arc::ptr_eq(&first, &r.tempos), "kept across an edit that leaves the tempo alone");
+    // So is a tempo clip renamed, recoloured, starred or grouped: it bends time as it did.
+    (p.automation[0].name, p.automation[0].color, p.automation[0].favorite, p.clips[0].group) = ("Ride".into(), [1, 2, 3], true, 4);
+    r.set_project(Arc::new(p.clone()));
+    assert!(Arc::ptr_eq(&first, &r.tempos), "kept across an edit of what the tempo clip is called and looks like");
+    // The stored tempo, a tempo clip's curve, its place or a mute on its track each make it anew.
+    let edits: [fn(&mut Project); 4] =
+        [|p| p.tempo = 90.0, |p| p.automation[0].points[1].value = 0.75, |p| p.clips[0].start = PPQ, |p| p.tracks[1].muted = true];
+    for edit in edits {
+        let before = r.tempos.clone();
+        let mut changed = p.clone();
+        edit(&mut changed);
+        r.set_project(Arc::new(changed.clone()));
+        assert!(!Arc::ptr_eq(&before, &r.tempos), "made anew");
+        assert_eq!(r.tempos.secs(&changed, f64::from(PPQ)), TempoMap::of(&changed).secs(&changed, f64::from(PPQ)));
+        r.set_project(Arc::new(p.clone()));
+    }
+}
+
+#[test]
+fn the_time_a_hosted_plugin_is_told_never_runs_back_under_a_pulsing_tempo() {
+    use loopcraft_project::{AutoPoint, AutomationClip, Clip, CurveMode, TEMPO_RANGE};
+    // A tempo that pulses between 60 and 120 BPM in two steps over 36 ticks, played from tick 17.
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 65), true);
+    let bpm = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    let pulse = AutoPoint { mode: CurveMode::Pulse, steps: 2, ..AutoPoint::at(0, bpm(60.0)) };
+    p.automation.push(AutomationClip { target: Target::Tempo, points: vec![pulse, AutoPoint::at(36, bpm(120.0))], ..AutomationClip::default() });
+    for (track, (len, source)) in [(4 * PPQ, ClipSource::Pattern { index: 0 }), (36, ClipSource::Automation { index: 0 })].into_iter().enumerate() {
+        p.clips.push(Clip { track, start: 0, len, offset: 0, source, muted: false, group: 0, audio: Default::default() });
+    }
+    let p = Arc::new(p);
+    let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.seek(17.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 128];
+    for _ in 0..40 {
+        r.render(&mut out);
+    }
+    let told = clocked(65);
+    let start = told.first().map_or(f64::NAN, |(_, t)| t.seconds);
+    assert!((start - TempoMap::of(&p).secs(&p, 17.0)).abs() < 1e-9, "it starts where the map has tick 17: {start}");
+    for (n, (_, t)) in told.iter().enumerate() {
+        assert!((t.seconds - start - (n * 128) as f64 / 8000.0).abs() < 1e-9, "block {n} runs on by the frames played: {t:?}");
+    }
+    assert!(told.last().is_some_and(|(_, t)| t.quarters > 36.0 / f64::from(PPQ)), "it played through the pulse");
+}
+
+#[test]
+fn a_loop_that_wraps_many_times_a_block_tells_each_part_where_it_is_in_the_loop() {
+    // At 48 kHz and 522 BPM a loop of one tick wraps every 58 frames or so, well over a hundred
+    // times in a long block: the block ends at each wrap, and each the plugin is handed starts
+    // inside the loop.
+    let mut p = Project { tempo: 522.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 66), true);
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(loopcraft_project::Clip { track: 0, start: 0, len: 4 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48000.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(Some((PPQ, PPQ + 1)));
+    r.seek(f64::from(PPQ));
+    r.play();
+    let mut long = vec![0.0; 2 * (2 * hosted::MAX_BLOCK)];
+    r.render(&mut long);
+    let parts = clocked(66);
+    assert!(parts.len() > 100, "{} blocks", parts.len());
+    assert_eq!(parts.iter().map(|(frames, _)| frames).sum::<usize>(), 2 * hosted::MAX_BLOCK, "every frame, once");
+    for (_, t) in parts {
+        let tick = t.quarters * f64::from(PPQ);
+        assert!(t.playing && (f64::from(PPQ)..f64::from(PPQ) + 1.0).contains(&tick), "inside the loop: {t:?}");
+    }
+}
+
+#[test]
+fn hosted_plugins_are_told_where_each_part_of_a_block_actually_starts() {
+    // At 312.5 BPM and 8000 frames a second a frame is 1/16 of a tick, exactly: a loop of one
+    // quarter note is six blocks of 256 frames, and the seventh starts where it wraps to.
+    let mut p = Project { tempo: 312.5, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("clock", 63), true);
+    p.mixer[0].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("clock", 64), false), ..EffectSlot::default() });
+    let pattern = ClipSource::Pattern { index: 0 };
+    p.clips.push(loopcraft_project::Clip { track: 0, start: 0, len: 4 * PPQ, offset: 0, source: pattern, muted: false, group: 0, audio: Default::default() });
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(Some((0, PPQ)));
+    r.play();
+    let mut out = vec![0.0; 2 * 256];
+    for _ in 0..7 {
+        r.render(&mut out);
+    }
+    for uid in [63, 64] {
+        let told = clocked(uid);
+        assert_eq!(told.len(), 7);
+        assert!((told[5].1.quarters - 5.0 / 6.0).abs() < 1e-9, "{:?}", told[5]);
+        assert_eq!((told[6].1.quarters, told[6].1.seconds, told[6].1.playing), (0.0, 0.0, true), "the wrap, not the loop's end");
+    }
+
+    // A count-in of a bar (3072 frames at 625 BPM) ends inside a long block: the block ends with
+    // it, and the next is told the song plays, from its start.
+    r.stop();
+    r.set_loop(None);
+    r.set_project(Arc::new(Project { tempo: 625.0, ..(*r.project).clone() }));
+    r.lead_in = LeadIn::Count;
+    r.play();
+    let mut long = vec![0.0; 2 * (hosted::MAX_BLOCK + 100)];
+    r.render(&mut long);
+    for uid in [63, 64] {
+        let parts = clocked(uid);
+        let [(counted, first), (played, second)] = parts[..] else { panic!("two parts: {parts:?}") };
+        assert!(counted == 3072 && !first.playing && first.quarters == 0.0, "{first:?}");
+        assert!(played == hosted::MAX_BLOCK + 100 - 3072 && second.playing && second.quarters == 0.0, "{second:?}");
+    }
+}
+
+/// The stand-in that keeps, in [`CUED`], each block's length, how many notes start in it, and
+/// whether it was told the song plays.
+struct Cued;
+
+static CUED: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+
+impl Hosted for Cued {
+    fn process(&mut self, notes: &[Note], transport: &Transport, l: &mut [f32], _r: &mut [f32]) {
+        let starts = notes.iter().filter(|n| n.touch == Touch::Key && n.vel > 0.0).count();
+        CUED.lock().unwrap().push((l.len(), starts, transport.playing));
+    }
+}
+
+#[test]
+fn the_first_note_after_a_count_in_comes_in_a_block_that_says_the_song_plays() {
+    // A note on the first step, and a count-in of a bar (3072 frames at 625 BPM and 8 kHz) that
+    // ends inside the second block of 2048 frames.
+    let mut p = Project { tempo: 625.0, ..project() };
+    p.channels[0].plugin = Plugin::of_hosted(entry("cued", 76), true);
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: STEP, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.lead_in = LeadIn::Count;
+    r.play();
+    let mut out = vec![0.0; 2 * 2048];
+    r.render(&mut out);
+    r.render(&mut out);
+    let cued = std::mem::take(&mut *CUED.lock().unwrap());
+    assert_eq!(cued, [(2048, 0, false), (1024, 0, false), (1024, 1, true)], "the note in the block that plays");
+}
+
+#[test]
 fn a_hosted_effect_works_on_its_track_and_one_that_does_not_load_passes_the_sound() {
     let mut p = project();
     let id = p.channels[0].id;
@@ -156,7 +830,9 @@ fn a_hosted_effect_works_on_its_track_and_one_that_does_not_load_passes_the_soun
 
 #[test]
 fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
-    let p = Arc::new(project());
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("held", COUNTED), true);
+    let p = Arc::new(p);
     let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), 8000.0);
     let mut out = vec![0.0; 2 * 256];
     r.note_on(0, 60, 1.0);
@@ -169,13 +845,182 @@ fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
     let before = LOADS.load(Ordering::SeqCst);
     let rebuilt = Hosts::build(&p, 8000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before, "a build keeps the copies it can");
-    assert!(Arc::ptr_eq(rebuilt.get(1).unwrap(), r.hosts().get(1).unwrap()));
+    assert!(Arc::ptr_eq(rebuilt.get(COUNTED).unwrap(), r.hosts().get(COUNTED).unwrap()));
     let _ = Hosts::build(&p, 16000.0, &r.hosts());
     assert_eq!(LOADS.load(Ordering::SeqCst), before + 1, "a new rate loads it again");
 
     let mut stored = (*p).clone();
     assert_eq!(r.hosts().store(&mut stored), 1);
     assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![0]);
+}
+
+#[test]
+fn a_key_let_go_while_its_instrument_was_busy_leaves_no_note_held() {
+    use loopcraft_project::envelope_controller as ev;
+    // The stand-in instrument and an Envelope Controller that follows its notes.
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let level = |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN);
+    let mut out = vec![0.0; 2 * 256];
+    let shared = r.hosts().get(1).cloned();
+    let Some(shared) = shared else { panic!("the stand-in is loaded") };
+
+    // A key pressed and let go while the instrument's editor holds it: the note is never handed
+    // to it, and once it is free again it plays nothing.
+    {
+        let _busy = shared.lock().unwrap();
+        r.note_on(0, 60, 1.0);
+        r.render(&mut out);
+        r.render(&mut out);
+        r.note_off(0, 60);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0), "no note is left held");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
+
+    // A key it was handed while free, let go while busy: it is let go of once it is free.
+    r.note_on(0, 62, 1.0);
+    r.render(&mut out);
+    assert!(out[0] > 0.0 && level(&r) > 0.5, "it sounds and the controller follows");
+    {
+        let _busy = shared.lock().unwrap();
+        r.render(&mut out);
+        r.note_off(0, 62);
+        r.render(&mut out);
+    }
+    for _ in 0..10 {
+        r.render(&mut out);
+    }
+    assert!(out.iter().all(|s| *s == 0.0) && r.pending.is_empty(), "its note off reached it");
+    assert!(level(&r) < 0.01, "{}", level(&r));
+}
+
+/// [`project`] with an Envelope Controller on mixer track 3 that follows every note within
+/// milliseconds, and its level after the last block.
+fn enveloped() -> (Project, fn(&Renderer) -> f32) {
+    use loopcraft_project::envelope_controller as ev;
+    let mut p = project();
+    let mut envelope = Plugin::new(PluginKind::EnvelopeController);
+    for (param, value) in [(ev::ATTACK, 1.0), (ev::DECAY, 1.0), (ev::SUSTAIN, 1.0), (ev::RELEASE, 5.0)] {
+        envelope.set(param, value);
+    }
+    p.mixer[3].effects = vec![EffectSlot { plugin: envelope, ..EffectSlot::default() }];
+    (p, |r: &Renderer| r.fx.get(3).and_then(|chain| chain.level(0)).unwrap_or(f32::NAN))
+}
+
+/// Renders a block of 256 frames of `r`: whether the instrument still sounds at its end.
+fn sounds(r: &mut Renderer) -> bool {
+    let mut out = vec![0.0; 2 * 256];
+    r.render(&mut out);
+    out.last().is_some_and(|s| *s != 0.0)
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_together_whatever_the_tempo_does() {
+    // A beat-long note at 120 BPM (half a second); a quarter of a second in, the tempo halves, so
+    // the quarter it has left takes half a second: it ends at 0.75 s, the instrument's and the
+    // controller's alike.
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 4 * STEP, vel: 1.0, ..Placed::default() }]);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    r.play();
+    let secs = |n: usize| (n * 256) as f64 / 8000.0;
+    let mut n = 0;
+    while secs(n) < 0.25 {
+        sounds(&mut r);
+        n += 1;
+    }
+    r.set_project(Arc::new(Project { tempo: 60.0, ..p }));
+    let mut heard = Vec::new();
+    while secs(n) < 1.0 {
+        let on = sounds(&mut r);
+        n += 1;
+        heard.push((secs(n), on, level(&r)));
+    }
+    for (t, on, level) in heard {
+        assert_eq!(on, level > 0.5, "at {t} s the instrument {} and the controller is at {level}", if on { "sounds" } else { "is silent" });
+        assert_eq!(on, t < 0.75, "at {t} s");
+    }
+}
+
+#[test]
+fn a_hosted_note_and_its_controller_let_go_where_a_launched_clip_is_cut() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    r.play();
+    for _ in 0..8 {
+        sounds(&mut r);
+    }
+    assert!(sounds(&mut r) && level(&r) > 0.9, "held: {}", level(&r));
+    r.release(0, 0);
+    sounds(&mut r);
+    assert!(!sounds(&mut r), "the instrument lets go with the clip");
+    assert!(level(&r) < 0.05, "and so does the controller: {}", level(&r));
+    assert!(r.pending.is_empty());
+}
+
+#[test]
+fn a_clip_cut_while_its_instrument_is_busy_leaves_no_note_held() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let (mut p, level) = enveloped();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Placed { start: 0, len: 3 * PPQ, vel: 1.0, ..Placed::default() }]);
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: 4 * PPQ,
+        offset: 0,
+        source: loopcraft_project::ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 8000.0);
+    let Some(shared) = r.hosts().get(1).cloned() else { panic!("the stand-in is loaded") };
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(0), LaunchMode::Gate, Quantize::None).is_some());
+    // The clip's note is due while the instrument's editor holds it, and the clip is cut before
+    // it is free again: the note is never handed to it.
+    {
+        let _busy = shared.lock().unwrap();
+        r.play();
+        for _ in 0..4 {
+            sounds(&mut r);
+        }
+        r.release(0, 0);
+        sounds(&mut r);
+        sounds(&mut r);
+    }
+    let heard: Vec<bool> = (0..10).map(|_| sounds(&mut r)).collect();
+    assert!(heard.iter().all(|on| !on), "no note is left held: {heard:?}");
+    assert!(r.pending.is_empty());
+    assert!(level(&r) < 0.01, "and the controller let go: {}", level(&r));
 }
 
 #[test]
@@ -186,7 +1031,7 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // one straight through track 2.
     p.channels[0].insert = 1;
     p.mixer[1].effects.push(EffectSlot { plugin: Plugin::of_hosted(entry("late", 3), false), ..EffectSlot::default() });
-    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() });
+    let other = p.add_channel(Channel { plugin: Plugin::of_hosted(entry("held", 4), true), volume: 1.0, insert: 2, ..Channel::default() }).unwrap();
     for ch in [0, other] {
         let id = p.channels[ch].id;
         p.patterns[0].notes.insert(id, vec![Placed { start: 2 * STEP, len: STEP, vel: 1.0, ..Placed::default() }]);
@@ -196,5 +1041,4 @@ fn a_plugin_that_reports_a_delay_is_made_up_for_on_the_paths_beside_it() {
     // Both arrive together, where the note is: the export cuts what the mix is late by.
     assert_eq!(left[1999], 0.0);
     assert!((left[2000] - 1.0).abs() < 1e-4, "both notes from the same frame: {}", left[2000]);
-    assert_eq!(super::hosted::delay(3), LATE);
 }

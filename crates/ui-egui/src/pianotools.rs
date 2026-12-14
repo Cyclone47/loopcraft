@@ -47,7 +47,7 @@ pub(crate) const PROPS_MANY: &str = "propsMany";
 const TICKS: f64 = 1e6;
 const GRID: (&str, &str, Input) = ("grid", "Grid (ticks)", Input::Number(1.0, 384.0, 24.0, 6.0));
 const SEED: (&str, &str, Input) = ("seed", "Seed", Input::Number(0.0, 9999.0, 1.0, 1.0));
-const LEVEL: (&str, &str, Input) = ("field", "Level", Input::Choice(&["velocity", "pan", "fine"]));
+const LEVEL: (&str, &str, Input) = ("field", "Level", Input::Choice(&["velocity", "pan", "fine", "cutoff", "resonance"]));
 const TIMING: f64 = 96.0;
 /// What a clip tool works on: handed over as the dialog opens, and not shown.
 const CLIP: (&str, &str, Input) = ("clip", "", Input::Fixed);
@@ -184,6 +184,8 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("velocity", "Velocity", Input::Number(0.0, 1.0, 0.8, 0.05)),
             ("pan", "Pan", Input::Number(-1.0, 1.0, 0.0, 0.05)),
             ("fine", "Fine pitch (cents)", Input::Number(-100.0, 100.0, 0.0, 5.0)),
+            ("cutoff", "Filter cutoff", Input::Number(-1.0, 1.0, 0.0, 0.05)),
+            ("resonance", "Resonance", Input::Number(-1.0, 1.0, 0.0, 0.05)),
             ("start", "Start (ticks)", Input::Number(0.0, TICKS, 0.0, 6.0)),
             ("len", "Length (ticks)", Input::Number(1.0, TICKS, 24.0, 6.0)),
             ("muted", "Muted", Input::Maybe),
@@ -199,6 +201,8 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("velocity", "Velocity", Input::Number(-1.0, 1.0, 0.0, 0.05)),
             ("pan", "Pan", Input::Number(-2.0, 2.0, 0.0, 0.05)),
             ("fine", "Fine pitch (cents)", Input::Number(-200.0, 200.0, 0.0, 5.0)),
+            ("cutoff", "Filter cutoff", Input::Number(-2.0, 2.0, 0.0, 0.05)),
+            ("resonance", "Resonance", Input::Number(-2.0, 2.0, 0.0, 0.05)),
             ("start", "Start (ticks)", Input::Number(-TICKS, TICKS, 0.0, 6.0)),
             ("len", "Length (ticks)", Input::Number(-TICKS, TICKS, 0.0, 6.0)),
             ("muted", "Muted", Input::Maybe),

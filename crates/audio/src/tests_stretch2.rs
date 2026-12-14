@@ -24,7 +24,7 @@ fn song(quality: f32, ramp: Option<(f32, f32)>) -> (Project, Arc<SampleBank>) {
     for (param, value) in [(sampler::STRETCH, 1.0), (sampler::TEMPO, 100.0), (sampler::QUALITY, quality)] {
         assert!(plugin.set(param, value));
     }
-    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() });
+    let ch = p.add_channel(Channel { plugin, volume: 1.0, ..Channel::default() }).unwrap();
     p.clips.push(clip(0, 0, BEATS * PPQ, ClipSource::Audio { channel: p.channels[ch].id }));
     if let Some((from, to)) = ramp {
         let value = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
@@ -209,9 +209,10 @@ fn reverberated(before: (&Project, &Impulses), after: (&Project, &Impulses), swa
 #[test]
 fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
     let (hall, plate) = (reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0)]), reverberant(&[(cv::IMPULSE, 2.0), (cv::DECAY, 0.6), (cv::SIZE, 0.9)]));
-    let first = Impulses::build(&hall, RATE, &Impulses::default());
-    let second = Impulses::build(&plate, RATE, &first);
-    assert!(second.fits(&plate) && !second.fits(&hall));
+    let first = Impulses::build(&hall, &SampleBank::new(), RATE, &Impulses::default());
+    let second = Impulses::build(&plate, &SampleBank::new(), RATE, &first);
+    let none = SampleBank::new();
+    assert!(second.fits(&plate, &none) && !second.fits(&hall, &none));
     let (old, new) = (reverberated((&hall, &first), (&hall, &first), 0), reverberated((&plate, &second), (&plate, &second), 0));
     // Under the tone, and in its tail at the block where the two responses are furthest apart.
     let apart = |swap: &usize| (new[*swap] - old[*swap - 1]).abs();
@@ -233,7 +234,7 @@ fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
     }
     // A third response asked for while a fade is under way waits its turn, and nothing breaks.
     let short = reverberant(&[(cv::DECAY, 0.3)]);
-    let third = Impulses::build(&short, RATE, &second);
+    let third = Impulses::build(&short, &SampleBank::new(), RATE, &second);
     let mut chain = fx::FxChain::default();
     let (mut l, mut r) = (vec![0.25f32; 9000], vec![0.25f32; 9000]);
     for (block, (l, r)) in l.chunks_mut(300).zip(r.chunks_mut(300)).enumerate() {
@@ -246,8 +247,8 @@ fn a_convolution_reverb_goes_over_to_another_response_without_a_step() {
 #[test]
 fn the_tail_of_a_convolution_reverb_rings_out_when_only_its_mix_is_turned_down() {
     let (wet, dry) = (reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0)]), reverberant(&[(cv::IMPULSE, 1.0), (cv::DECAY, 2.0), (cv::MIX, 0.0)]));
-    let impulses = Impulses::build(&wet, RATE, &Impulses::default());
-    assert!(impulses.fits(&dry), "the mix asks for no other response");
+    let impulses = Impulses::build(&wet, &SampleBank::new(), RATE, &Impulses::default());
+    assert!(impulses.fits(&dry, &SampleBank::new()), "the mix asks for no other response");
     let rings = reverberated((&wet, &impulses), (&wet, &impulses), 0);
     // The mix goes to nothing a little after the tone has ended: what is in the reverb still comes out.
     let out = reverberated((&wet, &impulses), (&dry, &impulses), 46000);
@@ -293,8 +294,8 @@ fn sound_cost() {
     println!("a 4.8 s clip along a ramp: made in {:.1} ms, checked in {:.3} ms", build.as_secs_f64() * 1000.0, start.elapsed().as_secs_f64() * 1000.0);
     // The reverb while it goes from one response to another, over and over, against one that stays.
     let (hall, plate) = (reverberant(&[(cv::DECAY, 4.0)]), reverberant(&[(cv::DECAY, 3.9)]));
-    let first = Impulses::build(&hall, RATE, &Impulses::default());
-    let second = Impulses::build(&plate, RATE, &first);
+    let first = Impulses::build(&hall, &SampleBank::new(), RATE, &Impulses::default());
+    let second = Impulses::build(&plate, &SampleBank::new(), RATE, &first);
     for fading in [false, true] {
         let (mut l, mut r, mut chain, mut worst) = (sound.channels[0].clone(), sound.channels[0].clone(), fx::FxChain::default(), 0.0f64);
         let start = Instant::now();

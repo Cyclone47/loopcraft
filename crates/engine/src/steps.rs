@@ -427,6 +427,34 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_instrument_keeps_the_channel_but_not_what_drove_its_parameters() {
+        use loopcraft_project::{Clip, ClipSource, PluginKind, Target};
+        let mut s = Session::default();
+        run(&mut s, "channel.group", json!({"channel": 1, "group": "Drums"}));
+        run(&mut s, "note.add", json!({"channel": 1, "start": 0, "key": 60}));
+        let id = s.project.channels[1].id;
+        run(&mut s, "automation.add", json!({"target": {"type": "channel-param", "channel": id, "param": 0}}));
+        run(&mut s, "automation.add", json!({"target": {"type": "channel-volume", "channel": id}}));
+        let replaced = run(&mut s, "channel.replace", json!({"channel": 1, "kind": "triple-osc"}));
+        assert_eq!((replaced["channel"].clone(), replaced["id"].clone(), s.channel), (json!(1), json!(id), 1));
+        let ch = &s.project.channels[1];
+        assert_eq!((ch.id, ch.plugin.kind, ch.group.as_str()), (id, PluginKind::TripleOsc, "Drums"));
+        assert_eq!(s.project.patterns[0].notes[&id].len(), 1, "its notes stay");
+        assert_eq!(s.project.automation.iter().map(|a| a.target.clone()).collect::<Vec<_>>(), [Target::ChannelVolume { channel: id }]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.automation.len(), 2);
+
+        // A channel whose sample plays audio clips keeps its instrument: the clips would lose their audio.
+        let clip =
+            Clip { track: 0, start: 0, len: 96, offset: 0, source: ClipSource::Audio { channel: id }, muted: false, group: 0, audio: Default::default() };
+        s.edit().clips.push(clip);
+        let kept = s.project.clone();
+        assert!(s.execute("channel.replace", &json!({"channel": 1, "kind": "triple-osc"})).is_err());
+        assert!(s.execute("channel.replace", &json!({"channel": 99, "kind": "triple-osc"})).is_err());
+        assert_eq!(s.project, kept);
+    }
+
+    #[test]
     fn groups_file_channels_and_the_filter_shows_one() {
         let mut s = Session::default();
         run(&mut s, "channel.selectMany", json!({"channels": [0, 3]}));

@@ -304,10 +304,11 @@ impl Sculpt {
     }
 
     /// The channel's parameters as they are now, for what a held note follows: the filter's
-    /// cutoff, resonance and sweeps, and the LFO's depths.
-    pub fn follow(&mut self, p: &Plugin) {
+    /// cutoff and resonance (each shifted by the note's own `shift`), sweeps, and the LFO's depths.
+    pub fn follow(&mut self, p: &Plugin, shift: (f32, f32)) {
         if let Some(f) = &mut self.filter {
-            (f.cutoff, f.resonance, f.amount, f.lfo) = (p.get(sm::CUTOFF), p.get(sm::RESONANCE), p.get(sm::FILTER_ENV), p.get(sm::LFO_CUTOFF));
+            let (cutoff, resonance) = ((p.get(sm::CUTOFF) + shift.0).clamp(0.0, 1.0), (p.get(sm::RESONANCE) + shift.1).clamp(0.0, 1.0));
+            (f.cutoff, f.resonance, f.amount, f.lfo) = (cutoff, resonance, p.get(sm::FILTER_ENV), p.get(sm::LFO_CUTOFF));
         }
         if let Some(lfo) = &mut self.lfo {
             (lfo.pitch, lfo.volume, lfo.pan) = (p.get(sm::LFO_PITCH), p.get(sm::LFO_VOLUME), p.get(sm::LFO_PAN));

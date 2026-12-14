@@ -22,7 +22,7 @@ fn song() -> Project {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     let kick = p.channels[0].id;
     p.patterns[0].notes.insert(kick, (0..8).map(|b| Note { start: b * 4 * STEP, ..Note::default() }).collect());
-    let bass = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() });
+    let bass = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), insert: 2, ..Channel::default() }).unwrap();
     let bass = p.channels[bass].id;
     p.patterns[0].notes.insert(bass, (0..16).map(|b| Note { key: 48, start: b * 2 * STEP, len: STEP, ..Note::default() }).collect());
     p.mixer[2].effects = vec![EffectSlot { plugin: Plugin::new(PluginKind::Distortion), ..EffectSlot::default() }];

@@ -40,18 +40,20 @@ pub struct FxRender {
 impl FxRender {
     /// `slots` over `input` (stereo, a mono input on both sides), the song standing still at
     /// `tempo` (what tempo-synced effects go by), then up to `tail_secs` of what rings on after it.
-    pub fn new(slots: Vec<EffectSlot>, input: AudioBuffer, tail_secs: f32, tempo: f32) -> Self {
+    /// `bank` holds the files the effects play (a convolution reverb's impulse response).
+    pub fn new(slots: Vec<EffectSlot>, input: AudioBuffer, tail_secs: f32, tempo: f32, bank: &SampleBank) -> Self {
         let sr = input.sample_rate.max(1) as f32;
         let mut project = Project::default();
         if let Some(insert) = project.mixer.first_mut() {
             insert.effects = slots.clone();
         }
-        let late: usize = slots.iter().map(|slot| latency(slot, sr)).sum();
+        let hosts = Hosts::build(&project, sr, &Hosts::default());
+        let late: usize = slots.iter().map(|slot| latency(slot, sr, &hosts)).sum();
         let tail = (tail_secs.clamp(0.0, 60.0) * sr) as usize;
         FxRender {
             chain: FxChain::new(&slots, sr),
-            impulses: Impulses::build(&project, sr, &Impulses::default()),
-            hosts: Hosts::build(&project, sr, &Hosts::default()),
+            impulses: Impulses::build(&project, bank, sr, &Impulses::default()),
+            hosts,
             total: input.frames().saturating_add(late).saturating_add(tail).min(MAX_RENDER_FRAMES),
             slots,
             input,
@@ -85,7 +87,8 @@ impl FxRender {
                 (*l, *r) = (side(0, self.fed + i).unwrap_or(0.0), side(1, self.fed + i).unwrap_or(0.0));
             }
             let (l, r) = (&mut l[..n], &mut r[..n]);
-            self.chain.process_at(&self.slots, l, r, &key, &self.impulses, &self.hosts, sr, self.tempo, Song::default());
+            // The song's clock stands still, but nothing is stopped: a Lo-Fi's tape runs ([`Song::stopped`]).
+            self.chain.process_at(&self.slots, l, r, &key, &self.impulses, &self.hosts, &[], sr, self.tempo, Song::default());
             let cut = self.late.min(n);
             self.late -= cut;
             for (side, block) in self.out.iter_mut().zip([&*l, &*r]) {
@@ -205,7 +208,7 @@ impl Offline {
                 match (self.r.playing, held) {
                     (true, _) => Phase::Whole { held, tail },
                     (false, 1..) => Phase::Whole { held: held.saturating_sub(BLOCK), tail },
-                    (false, 0) if tail == 0 || (quiet && self.r.voices.is_empty()) => Phase::Done,
+                    (false, 0) if tail == 0 || (quiet && !self.r.sounds_within(tail)) => Phase::Done,
                     (false, 0) => Phase::Whole { held, tail: tail.saturating_sub(BLOCK) },
                 }
             }
@@ -239,7 +242,7 @@ impl Offline {
             Phase::Tail(0) | Phase::Done => Phase::Done,
             Phase::Tail(tail) => {
                 let frames = tail.min(BLOCK);
-                if self.more(frames) && self.r.voices.is_empty() { Phase::Done } else { Phase::Tail(tail - frames) }
+                if self.more(frames) && !self.r.sounds_within(tail - frames) { Phase::Done } else { Phase::Tail(tail - frames) }
             }
         };
     }
@@ -274,7 +277,7 @@ impl Offline {
 
 #[cfg(test)]
 mod tests {
-    use loopcraft_project::{Plugin, PluginKind, maximizer};
+    use loopcraft_project::{Plugin, PluginKind, lofi, maximizer};
 
     use super::*;
 
@@ -292,15 +295,16 @@ mod tests {
     fn an_effect_runs_over_a_buffer_with_its_tail_and_on_time() {
         // A reverb rings on past the end, for as long as it is let, and stops when it has died away.
         let input = click(4000, 100, 2);
-        let cut = FxRender::new(vec![slot(PluginKind::Reverb)], input.clone(), 0.0, 120.0).run();
-        let rung = FxRender::new(vec![slot(PluginKind::Reverb)], input.clone(), 2.0, 120.0).run();
+        let bank = SampleBank::new();
+        let cut = FxRender::new(vec![slot(PluginKind::Reverb)], input.clone(), 0.0, 120.0, &bank).run();
+        let rung = FxRender::new(vec![slot(PluginKind::Reverb)], input.clone(), 2.0, 120.0, &bank).run();
         assert_eq!((cut.frames(), cut.channels.len()), (4000, 2));
         assert!(rung.frames() > 4000 && rung.frames() <= 4000 + 16000, "{}", rung.frames());
         assert!(rung.channels.iter().flatten().any(|s| *s != 0.0) && rung.channels[0][..4000] == cut.channels[0][..]);
         // A look-ahead limiter is late by its look-ahead: that is cut off, so the click stays where it was.
         let mut limiter = slot(PluginKind::Maximizer);
         limiter.plugin.set(maximizer::LOOKAHEAD, 5.0);
-        let render = FxRender::new(vec![limiter], click(4000, 1000, 1), 0.0, 120.0);
+        let render = FxRender::new(vec![limiter], click(4000, 1000, 1), 0.0, 120.0, &bank);
         assert_eq!(render.total(), 4000 + 40);
         let out = render.run();
         let loudest = out.channels[0].iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
@@ -308,11 +312,24 @@ mod tests {
     }
 
     #[test]
+    fn a_lofi_applied_to_a_selection_hisses_and_crackles() {
+        // The song stands still, but the tape a selection is rendered through runs: its noise is there.
+        let mut lofi = slot(PluginKind::LoFi);
+        lofi.plugin.set(lofi::HISS, 1.0);
+        lofi.plugin.set(lofi::CRACKLE, 1.0);
+        let silence = AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 8000]; 2] };
+        let out = FxRender::new(vec![lofi], silence, 0.0, 120.0, &SampleBank::new()).run();
+        let rms = (out.channels[0].iter().map(|s| s * s).sum::<f32>() / out.channels[0].len() as f32).sqrt();
+        assert!(out.frames() == 8000 && rms > 0.005, "{rms}");
+    }
+
+    #[test]
     fn nothing_to_run_and_no_input_are_survived() {
         let input = click(3000, 7, 2);
-        assert_eq!(FxRender::new(Vec::new(), input.clone(), 1.0, 120.0).run(), input, "no effects: the sound as it was, nothing after it");
-        assert_eq!(FxRender::new(vec![slot(PluginKind::Delay)], AudioBuffer::default(), 5.0, 120.0).run().frames(), 0);
-        let mut steps = FxRender::new(vec![slot(PluginKind::Chorus)], input, 0.0, f32::NAN);
+        let bank = SampleBank::new();
+        assert_eq!(FxRender::new(Vec::new(), input.clone(), 1.0, 120.0, &bank).run(), input, "no effects: the sound as it was, nothing after it");
+        assert_eq!(FxRender::new(vec![slot(PluginKind::Delay)], AudioBuffer::default(), 5.0, 120.0, &bank).run().frames(), 0);
+        let mut steps = FxRender::new(vec![slot(PluginKind::Chorus)], input, 0.0, f32::NAN, &bank);
         let mut n = 0;
         while steps.step(100) {
             n += 1;

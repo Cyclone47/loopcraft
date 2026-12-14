@@ -13,7 +13,14 @@ use crate::library::{self, Place};
 use crate::{Error, Result, Session, bounce};
 
 pub const COMMANDS: &[Command] = &[
-    cmd("view.pluginPicker", "Plugin picker", "View/Plugin picker", "F8", "open? (toggles when omitted), search?", |s, p| pick(s, p, Picker::Plugin)),
+    cmd(
+        "view.pluginPicker",
+        "Plugin picker",
+        "View/Plugin picker",
+        "F8",
+        "open? (toggles when omitted), search?, at? (offers instruments only, added at this rack row) | replace? (offers instruments only, put in place of this channel's)",
+        |s, p| pick(s, p, Picker::Plugin),
+    ),
     cmd("view.projectPicker", "Project picker", "View/Project picker", "Ctrl+F8", "open? (toggles when omitted), search?", |s, p| pick(s, p, Picker::Project)),
     cmd("view.generatorsInUse", "Generators in use", "View/Generators in use", "", "open? (toggles when omitted)", |s, p| {
         in_use(s, p, true, |v| &mut v.tools.generators)
@@ -54,11 +61,25 @@ pub enum Picker {
     Project,
 }
 
+/// What the plugin picker does with the instrument picked, when the rack's channel menu opened it
+/// for one row; it offers instruments only then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PickFor {
+    /// Added as a channel at this rack row.
+    Insert(usize),
+    /// Put in place of this channel's instrument.
+    Replace(usize),
+}
+
 /// Which pickers and tool windows are open. Serde data, as the rest of [`crate::View`] is.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tools {
     pub picker: Option<Picker>,
+    /// The row the open plugin picker inserts at or replaces; any instrument or effect is added
+    /// as usual when none.
+    pub pick_for: Option<PickFor>,
     /// What the open picker's search box narrows it to.
     pub search: String,
     pub generators: bool,
@@ -205,6 +226,12 @@ fn pick(s: &mut Session, p: &Value, picker: Picker) -> Result<Value> {
     let tools = &mut s.view.tools;
     let open = flag(p, "open").unwrap_or(tools.picker != Some(picker));
     tools.picker = open.then_some(picker);
+    let row = |key: &str| p.get(key).and_then(Value::as_u64).map(|row| row as usize);
+    tools.pick_for = match (open && picker == Picker::Plugin, row("at"), row("replace")) {
+        (true, _, Some(channel)) => Some(PickFor::Replace(channel)),
+        (true, Some(at), None) => Some(PickFor::Insert(at)),
+        _ => None,
+    };
     tools.search = text(p, "search").unwrap_or_default().chars().take(MAX_SEARCH).collect();
     Ok(json!({"open": open}))
 }
@@ -395,6 +422,16 @@ mod tests {
         assert_eq!(run(&mut s, "view.projectPicker", json!({}))["open"], false);
         assert_eq!(run(&mut s, "view.pluginPicker", json!({"open": false}))["open"], false);
         assert_eq!(s.view.tools.picker, None);
+        // Opened for a rack row: it remembers what it picks for, until it opens again or closes.
+        run(&mut s, "view.pluginPicker", json!({"open": true, "replace": 2}));
+        assert_eq!((s.view.tools.pick_for, &s.inspect()["view"]["tools"]["pick_for"]), (Some(PickFor::Replace(2)), &json!({"replace": 2})));
+        run(&mut s, "view.pluginPicker", json!({"open": true, "at": 1}));
+        assert_eq!(s.view.tools.pick_for, Some(PickFor::Insert(1)));
+        run(&mut s, "view.pluginPicker", json!({"open": true}));
+        assert_eq!(s.view.tools.pick_for, None);
+        run(&mut s, "view.pluginPicker", json!({"open": true, "at": 1}));
+        run(&mut s, "view.pluginPicker", json!({"open": false}));
+        assert_eq!(s.view.tools.pick_for, None);
 
         let windows: [(&str, fn(&Tools) -> bool); 6] = [
             ("view.generatorsInUse", |t| t.generators),

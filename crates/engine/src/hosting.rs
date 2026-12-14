@@ -18,7 +18,7 @@ pub const COMMANDS: &[Command] = &[
         "Add installed plugin",
         "",
         "",
-        "plugin ({format, path, id} of one `plugin.installed` lists, or its place there), insert? (an effect goes on this mixer track; the selected one when omitted)",
+        "plugin ({format, path, id} of one `plugin.installed` lists, or its place there), insert? (an effect goes on this mixer track; the selected one when omitted), at? (an instrument's rack row; the end when omitted) | replace? (the channel whose instrument it takes the place of)",
         add_installed,
     ),
     cmd("plugin.installed", "Installed plugins", "", "", "", installed),
@@ -205,10 +205,14 @@ fn found(p: &Value) -> Result<Found> {
     }
 }
 
-/// Adds the installed plugin `plugin` names: an instrument as a new channel (selected), an
-/// effect on the mixer track `insert`.
+/// Adds the installed plugin `plugin` names: an instrument as a new channel (selected) at the
+/// row `at`, or in place of the instrument of the channel `replace`; an effect on the mixer track
+/// `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let found = found(p)?;
+    if found.instrument && p.get("replace").is_none() {
+        crate::commands::room_in_rack(s, 1)?;
+    }
     let uid = s.project.fresh_uid();
     let hosted = Hosted { format: found.format, path: found.path, id: found.id, name: found.name.clone(), vendor: found.vendor, state: String::new(), uid };
     let plugin = Plugin::of_hosted(hosted, found.instrument);
@@ -216,19 +220,10 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
         let name = found.name.chars().take(64).collect();
         if p.get("replace").is_some() {
             let i = index(p, "replace", s.channel)?;
-            let ch = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
-            let id = ch.id;
-            ch.plugin = plugin;
-            ch.name = name;
-            s.channel = i;
+            let id = crate::commands::replace_instrument(s, i, plugin, name)?;
             return Ok(json!({"channel": i, "id": id, "uid": uid}));
         }
-        let end = s.edit().add_channel(Channel { name, plugin, ..Channel::default() });
-        let i = index(p, "at", end)?.min(end);
-        if let Some(below) = s.edit().channels.get_mut(i..) {
-            below.rotate_right(1);
-        }
-        s.channel = i;
+        let i = crate::commands::insert_channel(s, p, Channel { name, plugin, ..Channel::default() })?;
         return Ok(json!({"channel": i, "id": s.project.channels.get(i).map(|c| c.id), "uid": uid}));
     }
     let insert = index(p, "insert", s.insert)?;
@@ -322,5 +317,37 @@ mod tests {
         s.execute("channel.clone", &json!({"channel": added["channel"]})).unwrap();
         assert!(s.project.uids_given(), "{:?}", s.project.hosted().map(|h| h.uid).collect::<Vec<_>>());
         assert_eq!(s.project.hosted().count(), 2);
+    }
+
+    #[test]
+    fn an_installed_instrument_is_inserted_at_a_row_of_the_shown_group_or_replaces_one() {
+        use loopcraft_project::{Clip, ClipSource, Target};
+        install();
+        let mut s = Session::default();
+        s.execute("channel.group", &json!({"channel": 2, "group": "Keys"})).unwrap();
+        s.execute("channel.filter", &json!({"group": "Keys"})).unwrap();
+        let added = s.execute("plugin.addInstalled", &json!({"plugin": 0, "at": 1})).unwrap();
+        assert_eq!((added["channel"].clone(), s.channel), (json!(1), 1));
+        let ch = &s.project.channels[1];
+        assert_eq!((ch.plugin.kind, ch.group.as_str()), (PluginKind::HostedInstrument, "Keys"), "it stays in sight");
+
+        // In place: the channel stays itself, what drove the old instrument's parameters goes.
+        let id = s.project.channels[0].id;
+        s.execute("automation.add", &json!({"target": {"type": "channel-param", "channel": id, "param": 0}})).unwrap();
+        s.execute("automation.add", &json!({"target": {"type": "channel-pan", "channel": id}})).unwrap();
+        let count = s.project.channels.len();
+        let replaced = s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": 0})).unwrap();
+        assert_eq!((replaced["id"].clone(), s.project.channels.len(), s.project.channels[0].plugin.kind), (json!(id), count, PluginKind::HostedInstrument));
+        assert_eq!(s.project.automation.iter().map(|a| a.target.clone()).collect::<Vec<_>>(), [Target::ChannelPan { channel: id }]);
+
+        // Not a channel whose sample plays audio clips in the playlist.
+        let audio = s.project.channels[3].id;
+        let clip =
+            Clip { track: 0, start: 0, len: 96, offset: 0, source: ClipSource::Audio { channel: audio }, muted: false, group: 0, audio: Default::default() };
+        s.edit().clips.push(clip);
+        let kept = s.project.clone();
+        assert!(s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": 3})).is_err());
+        assert!(s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": 99})).is_err());
+        assert_eq!(s.project, kept);
     }
 }

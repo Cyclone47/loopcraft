@@ -153,6 +153,26 @@ impl Renderer {
             v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
             v.lane = 0;
         }
+        // And so for the hosted instruments that play its notes, and the Envelope Controllers that hear them.
+        let cut = frame as f64;
+        self.pending.retain_mut(|p| {
+            if p.lane != lane {
+                return true;
+            }
+            (p.gate, p.lane) = (p.gate.min((cut - p.on).max(0.0)), 0);
+            p.started || p.on < cut
+        });
+        self.gates.retain_mut(|g| {
+            if g.lane != lane {
+                return true;
+            }
+            (g.off, g.lane) = (g.off.min(cut), 0);
+            g.on < cut
+        });
+        // What its notes became that waits for its frame ([`crate::Waiting`]: echoes, arpeggio
+        // steps) and comes at or after the cut never starts either.
+        let at = self.elapsed + frame as u64;
+        self.waiting.retain(|w| w.lane != lane || w.frame < at);
     }
 
     /// Brings the lanes to song tick `at`, block frame `frame`: a clip that plays once and has

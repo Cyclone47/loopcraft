@@ -25,7 +25,7 @@ fn heaviest() -> (Arc<Project>, Arc<SampleBank>) {
         for (id, value) in [("arp", 1.0), ("arp_range", 2.0), ("echoes", 2.0)] {
             assert!(channel.settings.set(id, value), "{id}");
         }
-        let at = p.add_channel(channel);
+        let at = p.add_channel(channel).unwrap();
         let chord = [48, 55, 60, 64, 67, 72].map(|key| Note { key, len: 192, ..Note::default() });
         p.patterns[0].notes.insert(p.channels[at].id, chord.to_vec());
     }

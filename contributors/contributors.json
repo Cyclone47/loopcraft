@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "repo": "storytold/loopcraft",
+  "branch": "feat/contributors-view",
+  "head": "dbe6fbaa8daf40717040dc073b2e82290c69f3c3",
+  "head_date": "2026-12-12T15:30:53Z",
+  "commits": 276,
+  "unattributed_commits": 1,
+  "contributors": [
+    {
+      "login": "bflatastic",
+      "people_entry": false,
+      "github_name": null,
+      "prs": 15,
+      "commits": 227,
+      "lines_added": 116689,
+      "lines_deleted": 11697,
+      "binary_added": 80,
+      "binary_deleted": 3,
+      "first_commit": "2026-10-13T08:33:11Z",
+      "last_commit": "2026-11-01T16:57:01Z"
+    },
+    {
+      "login": "dylanmtaylor",
+      "people_entry": false,
+      "github_name": null,
+      "prs": 32,
+      "commits": 41,
+      "lines_added": 7721,
+      "lines_deleted": 6078,
+      "binary_added": 5,
+      "binary_deleted": 0,
+      "first_commit": "2026-11-09T15:12:11Z",
+      "last_commit": "2026-12-12T15:30:53Z"
+    },
+    {
+      "login": "FredApps",
+      "people_entry": false,
+      "github_name": null,
+      "prs": 3,
+      "commits": 6,
+      "lines_added": 274,
+      "lines_deleted": 129,
+      "binary_added": 0,
+      "binary_deleted": 0,
+      "first_commit": "2026-11-27T23:24:25Z",
+      "last_commit": "2026-12-11T02:20:34Z"
+    },
+    {
+      "login": "echelon",
+      "people_entry": false,
+      "github_name": null,
+      "prs": 1,
+      "commits": 1,
+      "lines_added": 6,
+      "lines_deleted": 0,
+      "binary_added": 0,
+      "binary_deleted": 0,
+      "first_commit": "2026-10-20T15:40:31Z",
+      "last_commit": "2026-10-20T15:40:31Z"
+    }
+  ],
+  "models": [
+    {
+      "id": "anthropic/claude-opus/5.5",
+      "company": "Anthropic",
+      "model": "Claude Opus",
+      "version": "5.5",
+      "commits": 16,
+      "lines_added": 20293,
+      "lines_deleted": 1638
+    }
+  ]
+}

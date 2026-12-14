@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{PluginKind, Project};
+use loopcraft_project::{Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -28,6 +28,7 @@ mod commands;
 pub mod composer;
 pub mod controllers;
 pub mod demo;
+pub mod gridkeys;
 pub mod hosting;
 pub mod jobs;
 pub mod library;
@@ -78,6 +79,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         bounce::COMMANDS,
         package::COMMANDS,
         pianoroll::COMMANDS,
+        gridkeys::COMMANDS,
         steps::COMMANDS,
         prefs::COMMANDS,
         stretch::COMMANDS,
@@ -474,21 +476,31 @@ impl Session {
         let lead_in = self.lead_in();
         let performing = (self.perform.on, f64::from(self.perform.home));
         let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
-        let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
-        // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
-        // round by itself past its last loop marker passes the first until the next command.
-        // Follow the playhead from the host's frame if that shows.
-        let (loop_range, staged) = (self.looped(pos), basis.stage(project.clone()));
-        let (stretched, impulses, (hosts, rate), _replaced) = self.with_renderer(|r| {
-            r.metronome = metronome;
-            r.set_monitor(monitor);
-            r.lead_in = lead_in;
-            r.set_loop(loop_range);
-            r.mode = mode;
-            r.perform(performing.0, performing.1);
-            (r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone())))
-        });
-        if !stretched.fits(&project, &bank) || !impulses.fits(&project) || !hosts.fits(&project, rate) {
+        // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
+        // finished loading, which plan other delays; a device that opened at another rate).
+        let (stretched, impulses, (hosts, rate), _replaced) = loop {
+            let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
+            // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
+            // round by itself past its last loop marker passes the first until the next command.
+            // Follow the playhead from the host's frame if that shows.
+            let (loop_range, mut staged) = (self.looped(pos), Some(basis.stage(project.clone())));
+            let installed = self.with_renderer(|r| {
+                let staged = staged.take_if(|staged| r.current(staged))?;
+                r.metronome = metronome;
+                r.set_monitor(monitor);
+                r.lead_in = lead_in;
+                r.set_loop(loop_range);
+                r.mode = mode;
+                r.perform(performing.0, performing.1);
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+            });
+            if let Some(installed) = installed {
+                break installed;
+            }
+            // (The stale staging goes here, off the renderer's lock.)
+            drop(staged);
+        };
+        if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
             stretch::restretch(&self.restretch, &self.renderer, project, bank);
         }
     }
@@ -504,12 +516,13 @@ impl Session {
         if self.song_mode { loopcraft_audio::song_secs(&self.project, tick) } else { tick * loopcraft_audio::ticks_to_secs(&self.project, 1) }
     }
 
-    /// Decodes every file a channel plays (audio, or a SoundFont for its player) that isn't in the
-    /// bank yet. Missing or unreadable files stay silent and are reported, never fatal.
+    /// Decodes every file a plugin plays (audio, a SoundFont for its player, a convolution
+    /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
+    /// silent (a reverb plays its synthesised space) and are reported, never fatal.
     pub(crate) fn load_samples(&mut self) -> Vec<String> {
         let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
         let project = self.project.clone();
-        for (plugin, path) in project.channels.iter().flat_map(|c| c.plugin.files().map(move |path| (&c.plugin, path))) {
+        for (plugin, path) in project.plugins().flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
@@ -526,6 +539,28 @@ impl Session {
             });
             if let Err(e) = loaded {
                 problems.push(format!("{path}: {e}"));
+            }
+        }
+        problems
+    }
+
+    /// [`Session::load_samples`], and then a warning for each impulse response of `plugins` (the
+    /// effects an operation just gave a file, or those of a project just opened) that cannot be
+    /// played, or not at the output's rate, whether its file was read now or was in the bank
+    /// already. A file is reported once.
+    pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
+        let mut problems = self.load_samples();
+        let rate = self.with_renderer(|r| r.sample_rate()) as u32;
+        for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
+            let told = format!("{path}: ");
+            let why = self.bank.get(path).and_then(|audio| {
+                loopcraft_audio::unplayable_impulse(audio)
+                    .or_else(|| loopcraft_audio::impulse_rate_problem(audio.sample_rate, rate).map(|why| format!("{why}; the synthesised space plays")))
+            });
+            if let Some(why) = why
+                && !problems.iter().any(|p| p.starts_with(&told))
+            {
+                problems.push(format!("{told}{why}"));
             }
         }
         problems
@@ -578,6 +613,7 @@ impl Session {
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
         to.push((std::mem::replace(&mut self.project, p), label));
         self.dirty = true;
+        midiio::forget_places(self);
         true
     }
 
@@ -603,8 +639,11 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        midiio::forget_places(self);
         autoedit::forget(self);
-        warnings.extend(self.load_samples());
+        // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
+        let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
+        warnings.extend(self.load_impulses(&reverbs));
         warnings
     }
 
@@ -633,11 +672,14 @@ impl Session {
         let pass = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
+            midiio::follow_channel(self);
         }
         // A command that took the project to edit and left it as it was has changed nothing: no
         // undo step, no unsaved work. (The whole project is compared, but only after the copy the
-        // edit made of it anyway, and only as far as the first difference.)
-        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project {
+        // edit made of it anyway, and only as far as the first difference.) Effects that are the
+        // same but not the same ones (a paste over its like, a copy moved past its original) are
+        // a change: the renderer tells them apart.
+        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project && loopcraft_project::same_effects(&before, &self.project) {
             self.project = before.clone();
         }
         if !Arc::ptr_eq(&before, &self.project) {

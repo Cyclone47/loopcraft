@@ -109,6 +109,7 @@ Nothing here was traced, sampled or copied from another product.
 | Demo song "First Light" | `crates/engine/src/demo.rs` | Original composition, written as code; plays only LoopCraft's synthesised instruments |
 | Demo songs "After Hours", "Rainy Window" and "Tide Pools" | `crates/engine/src/songs.rs` | Original compositions, written as code; they play only LoopCraft's synthesised instruments |
 | Starter templates | `crates/engine/src/templates.rs` | Original project layouts, written as code; two come with one bar of drums written for them |
+| Factory presets (among them the Envelope Controller's Filter Pluck, Chord Swell, Note Duck and Gate) | `crates/engine/src/presets.rs` (`FACTORY`) | Original parameter settings for LoopCraft's own plugins, written as code and set by the numbers; none was taken from another product's presets |
 | Reverb | `crates/dsp/src/lib.rs` | Schroeder/Moorer comb-allpass design with the widely published public-domain delay tunings |
 
 ## First-party brand marks

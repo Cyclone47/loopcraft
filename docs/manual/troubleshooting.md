@@ -59,6 +59,18 @@ project: save it.
 Each save also keeps the version it replaced as a backup. **Options ▸ File settings** lists them,
 newest first; click one to open it.
 
+## A plugin with a big library loses sounds or crashes
+
+On Linux, FreeBSD and macOS a process may have only so many files open at once, and plugins share
+LoopCraft's allowance (a bridged plugin's helper processes inherit it). LoopCraft raises its own
+allowance to the most the system grants it as it starts. If a big sample library still runs out:
+
+- Start LoopCraft from a terminal. A line `loopcraft: open-files limit not raised as asked` means the
+  raise failed, or could not be confirmed.
+- `ulimit -Hn` in that terminal shows the hard limit LoopCraft started with; it cannot go past it.
+  Raise it in the system's settings (`/etc/security/limits.conf` or the systemd `DefaultLimitNOFILE`
+  on Linux, `kern.maxfilesperproc` on FreeBSD and macOS) and start LoopCraft again.
+
 ## Names show as boxes
 
 Names in Japanese, Chinese, Korean, Arabic and other scripts need the shared Crafting Apps fonts
