@@ -582,27 +582,30 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
                         action = Some(("options.plugins", json!({})));
                     }
                     ui.separator();
-                    for k in visible_generators.iter().filter(|k| k.is_generator()) {
-                        if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.{}", k.id()), k.label(), enabled) {
-                            action = if is_replace {
-                                Some(("channel.replace", json!({"channel": i, "kind": k.id()})))
-                            } else {
-                                Some(("channel.add", json!({"kind": k.id(), "at": i})))
-                            };
-                        }
-                    }
-                    if !installed_generators.is_empty() {
-                        ui.separator();
-                        for (n, f) in &installed_generators {
-                            if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.installed.{n}"), &f.name, enabled) {
+                    // The instruments scroll: with many installed ones the list is longer than the window.
+                    egui::ScrollArea::vertical().id_salt(sub_id).max_height(320.0).show(ui, |ui| {
+                        for k in visible_generators.iter().filter(|k| k.is_generator()) {
+                            if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.{}", k.id()), k.label(), enabled) {
                                 action = if is_replace {
-                                    Some(("plugin.addInstalled", json!({"plugin": n, "replace": i})))
+                                    Some(("channel.replace", json!({"channel": i, "kind": k.id()})))
                                 } else {
-                                    Some(("plugin.addInstalled", json!({"plugin": n, "at": i})))
+                                    Some(("channel.add", json!({"kind": k.id(), "at": i})))
                                 };
                             }
                         }
-                    }
+                        if !installed_generators.is_empty() {
+                            ui.separator();
+                            for (n, f) in &installed_generators {
+                                if widgets::menu_item(app, ui, &menu, &format!("{sub_id}.installed.{n}"), &f.name, enabled) {
+                                    action = if is_replace {
+                                        Some(("plugin.addInstalled", json!({"plugin": n, "replace": i})))
+                                    } else {
+                                        Some(("plugin.addInstalled", json!({"plugin": n, "at": i})))
+                                    };
+                                }
+                            }
+                        }
+                    });
                 });
                 widgets::submenu(app, ui, &format!("{menu}.{sub_id}"), sub_label, &entry);
             }
@@ -1083,6 +1086,23 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!has(&h, "rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn the_instruments_of_the_insert_submenu_scroll() {
+        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
+        let channels = rig.app().session.project.channels.len();
+        let row = rig.rect("rack.0.name").center();
+        rig.click_at(row, json!({"button": "secondary"}));
+        rig.click("rack.0.menu.insert");
+        // The list is bounded (installed instruments add to it): its last entry starts out of sight.
+        let kind = loopcraft_engine::workspace::visible_kinds().into_iter().rfind(|k| k.is_generator()).unwrap();
+        let last = format!("rack.0.menu.insert.{}", kind.id());
+        assert!(rig.app().out_of_sight(&last), "the list scrolls instead of running off the window");
+        // A click on it scrolls it into sight and inserts it at the row.
+        rig.click(&last);
+        let project = &rig.app().session.project;
+        assert_eq!((project.channels.len(), project.channels[0].plugin.kind), (channels + 1, kind));
     }
 
     #[test]

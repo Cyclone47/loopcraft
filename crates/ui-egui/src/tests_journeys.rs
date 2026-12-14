@@ -781,8 +781,10 @@ fn journey_6_the_keyboard_alone() {
     rig.key("ArrowLeft");
     chord(&mut rig, "shift", "F10");
     assert_eq!(on(&rig), "rack.2.menu.rename");
-    rig.key("R");
-    rig.key("R");
+    // R goes from Rename through Replace and Rotate left to Rotate right.
+    for _ in 0..3 {
+        rig.key("R");
+    }
     assert_eq!(on(&rig), "rack.2.menu.rotateRight");
     rig.key("Enter");
     assert!(!rig.has("rack.2.menu.rotateRight") && steps(&rig, 0, 2) == [1, 3, 5, 7], "{:?} {}", steps(&rig, 0, 2), rig.app().status);

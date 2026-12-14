@@ -654,6 +654,11 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        // A picker opened for a row of the rack was for the project that was there: its channel ids
+        // mean other channels in this one.
+        if self.view.tools.pick_for.take().is_some() {
+            self.view.tools.picker = None;
+        }
         midiio::forget_places(self);
         autoedit::forget(self);
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.

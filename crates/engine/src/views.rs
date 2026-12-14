@@ -8,7 +8,7 @@ use loopcraft_project::{BEAT_UNITS, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, cmd, flag, missing, need, num, text, toggle};
+use crate::commands::{Command, cmd, flag, index, missing, need, num, text, toggle};
 use crate::library::{self, Place};
 use crate::{Error, Result, Session, bounce};
 
@@ -236,9 +236,14 @@ pub const MAX_SEARCH: usize = 64;
 /// Opens or closes a picker. One shows at a time, and it opens with the search it is given.
 fn pick(s: &mut Session, p: &Value, picker: Picker) -> Result<Value> {
     let open = flag(p, "open").unwrap_or(s.view.tools.picker != Some(picker));
-    let row = |key: &str| p.get(key).and_then(Value::as_u64).map(|row| row as usize);
-    let pick_for = match (open && picker == Picker::Plugin, row("at"), row("replace")) {
-        (true, _, Some(i)) => Some(PickFor::Replace(s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.id)),
+    // A row given is checked before anything changes: a malformed one is an error, not the
+    // general picker, and an insert is held to the rows there are (the end at most).
+    let row = |key: &str| p.get(key).filter(|v| !v.is_null()).map(|_| index(p, key, 0)).transpose();
+    let (at, replace) = (row("at")?, row("replace")?);
+    let channels = &s.project.channels;
+    let pick_for = match (open && picker == Picker::Plugin, at, replace) {
+        (true, _, Some(i)) => Some(PickFor::Replace(channels.get(i).ok_or_else(|| missing("channel", i))?.id)),
+        (true, Some(at), None) if at > channels.len() => return Err(Error::BadParam(format!("'at' is past the rack's last row ({})", channels.len()))),
         (true, Some(at), None) => Some(PickFor::Insert(at)),
         _ => None,
     };
@@ -508,6 +513,36 @@ mod tests {
         run(&mut s, "channel.remove", json!({"channel": 0}));
         assert_eq!(pick_for.replace_row(&s.project), None);
         assert_eq!(PickFor::Insert(1).replace_row(&s.project), None);
+    }
+
+    #[test]
+    fn a_new_project_closes_the_picker_opened_for_a_row_of_the_old_one() {
+        let mut s = Session::default();
+        let id = s.project.channels[1].id;
+        run(&mut s, "view.pluginPicker", json!({"open": true, "replace": 1}));
+        // Ctrl+N while it is open: the new project's channels reuse the old ids.
+        run(&mut s, "file.new", json!({}));
+        assert!(s.project.channels.iter().any(|c| c.id == id));
+        assert_eq!((s.view.tools.picker, s.view.tools.pick_for), (None, None));
+        // The general picker is not about any row, and stays open.
+        run(&mut s, "view.pluginPicker", json!({"open": true}));
+        run(&mut s, "file.new", json!({}));
+        assert_eq!(s.view.tools.picker, Some(Picker::Plugin));
+    }
+
+    #[test]
+    fn a_picker_row_is_checked_before_the_picker_opens() {
+        let mut s = Session::default();
+        let rows = s.project.channels.len();
+        for bad in [json!(-1), json!(1.5), json!("2"), json!(u64::MAX), json!(rows)] {
+            assert!(s.execute("view.pluginPicker", &json!({"open": true, "replace": bad})).is_err(), "replace {bad}");
+        }
+        for bad in [json!(-1), json!("1"), json!(u64::MAX), json!(rows + 1)] {
+            assert!(s.execute("view.pluginPicker", &json!({"open": true, "at": bad})).is_err(), "at {bad}");
+        }
+        assert_eq!((s.view.tools.picker, s.view.tools.pick_for), (None, None), "nothing opened");
+        run(&mut s, "view.pluginPicker", json!({"open": true, "at": rows}));
+        assert_eq!(s.view.tools.pick_for, Some(PickFor::Insert(rows)), "the end is a row a channel can take");
     }
 
     /// (Toolbar groups are a preference: see the test in `prefs`.)
