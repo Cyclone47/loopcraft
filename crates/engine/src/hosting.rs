@@ -210,7 +210,9 @@ fn found(p: &Value) -> Result<Found> {
 /// `insert`.
 fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let found = found(p)?;
-    if found.instrument && p.get("replace").is_none() {
+    // The channel whose instrument it takes the place of; a `replace` that is null is none.
+    let replace = p.get("replace").filter(|v| !v.is_null()).map(|_| index(p, "replace", 0)).transpose()?;
+    if found.instrument && replace.is_none() {
         crate::commands::room_in_rack(s, 1)?;
     }
     let uid = s.project.fresh_uid();
@@ -218,8 +220,7 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = Plugin::of_hosted(hosted, found.instrument);
     if found.instrument {
         let name = found.name.chars().take(64).collect();
-        if p.get("replace").is_some() {
-            let i = index(p, "replace", s.channel)?;
+        if let Some(i) = replace {
             let id = crate::commands::replace_instrument(s, i, plugin, name)?;
             return Ok(json!({"channel": i, "id": id, "uid": uid}));
         }
@@ -348,6 +349,19 @@ mod tests {
         let kept = s.project.clone();
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": 3})).is_err());
         assert!(s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": 99})).is_err());
+        assert!(s.execute("plugin.addInstalled", &json!({"plugin": 0, "replace": -1})).is_err());
         assert_eq!(s.project, kept);
+    }
+
+    #[test]
+    fn a_null_replace_is_none_and_the_instrument_is_inserted_at_its_row() {
+        install();
+        let mut s = Session::default();
+        s.execute("channel.select", &json!({"channel": 0})).unwrap();
+        let (count, selected) = (s.project.channels.len(), s.project.channels[0].clone());
+        let added = s.execute("plugin.addInstalled", &json!({"plugin": 0, "at": 1, "replace": null})).unwrap();
+        assert_eq!((added["channel"].clone(), s.project.channels.len()), (json!(1), count + 1));
+        assert_eq!(s.project.channels[1].plugin.kind, PluginKind::HostedInstrument);
+        assert_eq!(s.project.channels[0], selected, "the selected channel keeps its instrument");
     }
 }

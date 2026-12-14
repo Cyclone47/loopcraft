@@ -697,6 +697,8 @@ fn fuzz(from: Start, seed: u64, steps: usize) -> Vec<String> {
         let began = Instant::now();
         let outcome = caught(|| s.execute(command.id, &params));
         let took = began.elapsed();
+        // Taken before the jobs are carried on below: what they place is theirs, not the command's.
+        let left_another = !Arc::ptr_eq(&before, &s.project);
         *TALLY.lock().unwrap().entry(command.id).or_default() += usize::from(matches!(outcome, Ok(Ok(_))));
         if let Ok(Ok(answer)) = &outcome {
             strings(answer, &mut seen);
@@ -714,7 +716,7 @@ fn fuzz(from: Start, seed: u64, steps: usize) -> Vec<String> {
         let verdict = match outcome {
             Err(panic) => Err(format!("panicked: {panic}")),
             Ok(_) if took > Duration::from_secs(20) => Err(format!("took {took:?}")),
-            Ok(Err(_)) if !Arc::ptr_eq(&before, &s.project) => Err("failed, and left another project behind".into()),
+            Ok(Err(_)) if left_another => Err("failed, and left another project behind".into()),
             Ok(_) => sound(&s).and_then(|()| {
                 // Taking the step back and making it again leads to the same project.
                 let now = s.project.clone();

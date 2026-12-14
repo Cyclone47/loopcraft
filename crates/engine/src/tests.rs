@@ -355,6 +355,13 @@ fn editing_several_notes_at_once() {
     run(&mut s, "note.edit", json!({"dkey": -500, "dstart": -500}));
     assert!(notes(&s).iter().all(|n| n.0 == 0 && n.1 == 0));
     run(&mut s, "edit.undo", json!({}));
+    // Shortened together, no note goes below the shortest length asked for, and the rest keep the delta.
+    run(&mut s, "note.edit", json!({"indexes": [0, 3], "dlen": -4, "shortest": 12}));
+    assert!(notes(&s)[0].2 == notes(&s)[3].2 && notes(&s)[0].2 < 20 && notes(&s)[0].2 > 12, "both shortened alike, above the floor");
+    run(&mut s, "note.edit", json!({"indexes": [0, 1], "dlen": -100, "shortest": 12}));
+    assert!(notes(&s)[0].2 == 12 && notes(&s)[1].2 == 12, "a floor, not nothing");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
 
     assert_eq!(run(&mut s, "note.duplicate", json!({"indexes": [1, 2]}))["indexes"], json!([4, 5]));
     assert_eq!(notes(&s)[4..], [(72, 74, 24), (96, 76, 24)], "the copy starts where the original span ends");

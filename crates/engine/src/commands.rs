@@ -170,7 +170,7 @@ pub const CORE: &[Command] = &[
         "Change notes",
         "",
         "",
-        "channel?, pattern?, indexes? (all when omitted), dstart?, dkey?, dlen? (deltas), vel?, quantize? (grid in ticks)",
+        "channel?, pattern?, indexes? (all when omitted), dstart?, dkey?, dlen? (deltas), shortest? (ticks: no note ends up shorter), vel?, quantize? (grid in ticks)",
         note_edit,
     ),
     cmd("note.removeMany", "Delete notes", "", "", "channel?, pattern?, indexes? (all when omitted)", note_remove_many),
@@ -1205,6 +1205,8 @@ pub(crate) fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
 fn note_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let (dstart, dkey, dlen) = (delta(p, "dstart"), delta(p, "dkey"), delta(p, "dlen"));
     let grid = num(p, "quantize").map(|g| g.clamp(1.0, 96.0 * 64.0) as i64);
+    // A resize by a grid keeps every note at least a grid cell long.
+    let shortest = num(p, "shortest").map_or(1, |t| t.clamp(1.0, f64::from(MAX_TICK)) as i64);
     let notes = notes_mut(s, p)?;
     for i in note_indexes(p, notes.len())? {
         let Some(n) = notes.get_mut(i) else { continue };
@@ -1214,7 +1216,7 @@ fn note_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         n.start = start as u32;
         n.key = (i64::from(n.key) + dkey).clamp(0, 127) as u8;
-        n.len = (i64::from(n.len) + dlen).clamp(1, i64::from(MAX_TICK)) as u32;
+        n.len = (i64::from(n.len) + dlen).clamp(shortest, i64::from(MAX_TICK)) as u32;
         set_f32(p, "vel", &mut n.vel, 0.0, 1.0);
     }
     Ok(Value::Null)
